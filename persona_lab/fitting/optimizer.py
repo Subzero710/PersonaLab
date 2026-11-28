@@ -113,7 +113,7 @@ def _stage_boundary(model, data, parameters):
 
 
 def fit_identity(model, observations, config=None, *, initial=None, progress=None,
-                 trace_stages=False, profile=None) -> FitResult:
+                 trace_stages=False, profile=None, correspondences=None) -> FitResult:
     """Fit a single subject using only observations, a verified model and explicit inputs.
 
     Configuration and initialization errors raise ValueError. Numerical failures
@@ -139,10 +139,16 @@ def fit_identity(model, observations, config=None, *, initial=None, progress=Non
     if profile is not None:
         profile.start("initialization")
     started = perf_counter()
-    data = prepare_observations(observations, model.reference, config)
+    data = prepare_observations(observations, model.reference, config, model=model,
+                                correspondences=correspondences)
     selection = resolve_selection(model, config)
-    initial_state, choices = initialize(model, data, config, initial)
-    parameters = FittingParameters(model, data, initial_state, selection, config)
+    geometry = None
+    if data.surface is not None:
+        if len(selection.identity) == model.head.identity_dim or len(selection.expression) == model.head.expression_dim:
+            raise ValueError("Dense fitting requires a restricted native parameter selection")
+        geometry = data.surface.sparse_geometry(model)
+    initial_state, choices = initialize(model, data, config, initial, geometry=geometry)
+    parameters = FittingParameters(model, data, initial_state, selection, config, geometry=geometry)
     groups = parameters.groups()
     if not any(stage.iterations and any(groups[name] for name in stage.groups)
                for stage in config.stages):
@@ -259,6 +265,8 @@ def fit_identity(model, observations, config=None, *, initial=None, progress=Non
     if config.lm.fp64_square_root:
         instrumentation["square_root_stages"] = run.square_root_stages
     elapsed = perf_counter() - started
+    provenance = data.dense_provenance()
+    dense_provenance = {} if provenance is None else {"dense_observations": provenance}
     return FitResult(
         model=deepcopy(model.metadata), dtype=model.numpy_dtype.name,
         device=str(device), config=config, selection=selection,
@@ -266,6 +274,7 @@ def fit_identity(model, observations, config=None, *, initial=None, progress=Non
         final=final, initial_reprojection=initial_stats, final_reprojection=final_stats,
         history=tuple(history), stages=tuple(stages), status=status, reason=reason,
         runtime={
+            **dense_provenance,
             "python": platform.python_version(), "numpy": np.__version__,
             "torch": str(torch.__version__), "initialization_seconds": initialization_seconds,
             "optimization_seconds": elapsed - initialization_seconds, "total_seconds": elapsed,
