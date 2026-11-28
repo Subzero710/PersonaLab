@@ -60,6 +60,47 @@ def native_rows(rows, triangles, groups, vertex_count):
     return output
 
 
+def published_definition(model, rows, native):
+    """Build the same complete pinned definition used by the real-data audit."""
+    from .dense_observations import ObservationPoint, ObservationSchema
+    from .surface_correspondences import NativeLocation, SurfaceCorrespondence, SurfaceCorrespondences
+
+    if len(rows) != 620 or len(native) != 620 or any(r["issues"] for r in native):
+        raise ValueError("Require all 620 structurally admissible published locations")
+    schema = ObservationSchema("facepoints-620-dfl", 1, "aligned_pixels", tuple(
+        ObservationPoint(f"fp:{r['index']}", r["class"]) for r in rows))
+    candidate = SurfaceCorrespondences(schema, model.metadata["topology_sha256"], tuple(
+        SurfaceCorrespondence(f"fp:{r['index']}", NativeLocation(r["location"]["kind"],
+            r["location"]["index"], tuple(r["location"]["weights"]), tuple(r["location"]["vertex_indices"])),
+            tuple(r["native_groups"]), f"Myned AI points_gnm.json revision {REVISION}, index {r['index']}",
+            "Published detector target; structure checked, independent anatomical accuracy and visibility unverified",
+            duplicate_of=r["duplicate_of"])
+        for r in native), source_sha256=FACEPOINTS_POINTS_SHA256)
+    bound = candidate.bind(model)
+    if len(bound.slots) != 620:
+        raise ValueError("Require all 620 published locations")
+    # Compare actual published evaluation with binder evaluation on the pinned mesh.
+    verts = model.reference.detach().cpu().numpy()
+    expected_xyz = np.stack([np.asarray(r["weights"]) @ verts[r["vertices"]] for r in rows])
+    actual = bound.evaluate(model.reference).detach().cpu().numpy()
+    if not np.allclose(expected_xyz, actual, atol=1e-12, rtol=0):
+        raise ValueError("Native binder changed published barycentric positions")
+    if sum(r["duplicate_of"] is not None for r in native) != 11:
+        raise ValueError("Published release must preserve all 11 duplicate aliases")
+    return candidate
+
+
+def load_published_definition(model, release):
+    """Authenticate the actual release and bind it without inference or output files."""
+    release = Path(release)
+    if digest(release / "points_gnm.json") != FACEPOINTS_POINTS_SHA256:
+        raise ValueError("Facepoints point definition differs from the audited release")
+    rows = point_rows(release)
+    groups = dict(zip(model.head.vertex_group_names, model.head.vertex_groups.detach().cpu().numpy(), strict=True))
+    native = native_rows(rows, model.triangles, groups, model.head.num_vertices)
+    return published_definition(model, rows, native)
+
+
 def geometry_validation(model, definition, rows):
     """Full native FP64 projection Jacobian and multi-view geometry checks.
 
@@ -116,7 +157,7 @@ def main():
     from .dense_observations import DenseObservation, ImageProvenance, ModelAsset, ObservationPoint, ObservationSchema
     from .dfl import DFLFaceSample, iter_dataset
     from .observations import LandmarkObservation
-    from .surface_correspondences import NativeLocation, SurfaceCorrespondence, SurfaceCorrespondences, load_correspondences
+    from .surface_correspondences import load_correspondences
 
     p = argparse.ArgumentParser(description=__doc__)
     for name in ("input", "selection", "release", "inference", "model-file", "output"):
@@ -143,24 +184,7 @@ def main():
     geometry_check = None
     if not any(r["issues"] for r in native):
         try:
-            candidate = SurfaceCorrespondences(schema, model.metadata["topology_sha256"], tuple(
-                SurfaceCorrespondence(f"fp:{r['index']}", NativeLocation(r["location"]["kind"],
-                    r["location"]["index"], tuple(r["location"]["weights"]), tuple(r["location"]["vertex_indices"])),
-                    tuple(r["native_groups"]), f"Myned AI points_gnm.json revision {REVISION}, index {r['index']}",
-                    "Published detector target; structure checked, independent anatomical accuracy and visibility unverified",
-                    duplicate_of=r["duplicate_of"])
-                for r in native), source_sha256=FACEPOINTS_POINTS_SHA256)
-            bound = candidate.bind(model)
-            if len(bound.slots) != 620:
-                raise ValueError("Require all 620 published locations")
-            # Compare actual published evaluation with binder evaluation on the pinned mesh.
-            verts = model.reference.detach().cpu().numpy()
-            expected_xyz = np.stack([np.asarray(r["weights"]) @ verts[r["vertices"]] for r in rows])
-            actual = bound.evaluate(model.reference).detach().cpu().numpy()
-            if not np.allclose(expected_xyz, actual, atol=1e-12, rtol=0):
-                raise ValueError("Native binder changed published barycentric positions")
-            if sum(r["duplicate_of"] is not None for r in native) != 11:
-                raise ValueError("Published release must preserve all 11 duplicate aliases")
+            candidate = published_definition(model, rows, native)
             geometry_check = geometry_validation(model, candidate, rows)
             if not geometry_check["passed"]:
                 raise ValueError("Full/sparse numerical equivalence failed")

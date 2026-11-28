@@ -25,6 +25,8 @@ from .fitting.observations import prepare_observations
 from .fitting.results import FAILED_STATUSES, _write_result
 from .mediapipe_face import ASSET, PROVIDER, PROVIDER_VERSION, SCHEMAS
 from .observations import LandmarkObservation
+from .facepoints_fit import SCHEMA as FACEPOINTS_SCHEMA, load_inputs as load_facepoints_inputs, ordered_samples
+from .facepoints_inference import digest as file_sha256
 from .surface_correspondences import load_correspondences
 
 
@@ -41,7 +43,8 @@ def _parser():
     inputs.add_argument("--input", type=Path, help="DeepFaceLab ZIP, JPEG, or directory")
     inputs.add_argument("--benchmark", type=Path, help="Issue #4 benchmark dataset directory")
     inputs.add_argument("--dense-input", type=Path, help="versioned dense observation directory")
-    parser.add_argument("--observation-schema", choices=SCHEMAS)
+    parser.add_argument("--observation-schema", choices=(*SCHEMAS, FACEPOINTS_SCHEMA.identifier))
+    parser.add_argument("--facepoints-release", type=Path, help="explicit pinned non-commercial Facepoints release")
     parser.add_argument("--correspondences", type=Path, help="reviewed dense surface definition")
     parser.add_argument("--dense-images", type=Path, help="explicit original extraction input for dense overlays")
     parser.add_argument("--diagnose-only", action="store_true", help="project the initialized dense fit without optimizing")
@@ -50,7 +53,7 @@ def _parser():
     parser.add_argument("--require-images", type=_positive_int, help="reject unless exactly N observations are selected")
     parser.add_argument("--require-convergence", action="store_true", help="return failure unless final stage converges; retain the result")
     parser.add_argument("--selection", choices=("first", "sample"), default="first")
-    parser.add_argument("--observation-id", action="append", help="ordered benchmark observation ID; repeatable")
+    parser.add_argument("--observation-id", action="append", help="ordered observation ID; repeatable")
     parser.add_argument("--model-version", choices=("v3",), default="v3")
     parser.add_argument("--model-file", type=Path)
     parser.add_argument("--device", default="cpu")
@@ -133,6 +136,11 @@ def _selection(ids, args, seed):
 
 
 def _real_input(args, config, dtype, device):
+    if args.observation_id:
+        selected = ordered_samples(args.input, args.observation_id)
+        observations = tuple(LandmarkObservation.from_dfl(sample, dtype=dtype, device=device) for sample in selected)
+        return observations, selected, {"source": str(args.input), "selected": len(selected), "selection": "explicit",
+                                        **({"dataset_sha256": file_sha256(args.input)} if args.input.is_file() else {})}
     samples = []
     accepted, rejected = 0, 0
     rng = np.random.default_rng(config.seed)
@@ -165,9 +173,15 @@ def _run(args):
     if not args.benchmark and (args.subject is not None or args.predictions is not None):
         raise ValueError("--subject and --predictions require --benchmark")
     if args.observation_id and (
-        not (args.benchmark or args.dense_input) or args.max_images is not None or args.selection != "first"
+        args.max_images is not None or args.selection != "first"
     ):
-        raise ValueError("--observation-id requires --benchmark or --dense-input without sampling or --max-images")
+        raise ValueError("--observation-id cannot be combined with sampling or --max-images")
+    facepoints = args.observation_schema == FACEPOINTS_SCHEMA.identifier
+    if facepoints != (args.facepoints_release is not None):
+        raise ValueError("Select Facepoints schema and --facepoints-release together")
+    if facepoints and (not args.dense_input or not args.dense_images or not args.overlays or args.dtype != "float64"
+                       or config.camera_mode != "estimated" or config.landmark_subset is not None):
+        raise ValueError("Facepoints protocol requires dense input, source rasters, overlays, FP64 estimated camera and all slots")
     if args.dense_input:
         if args.observation_schema is None or args.correspondences is None:
             raise ValueError("--dense-input requires --observation-schema and --correspondences")
@@ -190,6 +204,7 @@ def _run(args):
     load_seconds = perf_counter() - started
     samples = ()
     mapping = None
+    uncertainty = None
     if args.benchmark:
         dataset = load_dataset(args.benchmark)
         if model.metadata != dataset.model_metadata:
@@ -207,21 +222,33 @@ def _run(args):
             "selected": len(ids), "selection": "explicit" if args.observation_id else args.selection,
         }
     elif args.dense_input:
-        schema = SCHEMAS[args.observation_schema]
-        dataset = load_dense_dataset(
-            args.dense_input, schema=schema, provider=PROVIDER, provider_version=PROVIDER_VERSION,
-            asset=ASSET, device=model.reference.device, dtype=dtype,
-        )
-        mapping = load_correspondences(args.correspondences, schema)
+        if facepoints:
+            schema = FACEPOINTS_SCHEMA
+            dataset, mapping, uncertainty, _ = load_facepoints_inputs(
+                model, args.dense_input, args.correspondences, args.facepoints_release, args.dense_images)
+        else:
+            schema = SCHEMAS[args.observation_schema]
+            dataset = load_dense_dataset(
+                args.dense_input, schema=schema, provider=PROVIDER, provider_version=PROVIDER_VERSION,
+                asset=ASSET, device=model.reference.device, dtype=dtype,
+            )
+            mapping = load_correspondences(args.correspondences, schema)
         all_ids = tuple(attempt.observation_id for attempt in dataset.attempts)
         ids = tuple(args.observation_id) if args.observation_id else _selection(all_ids, args, config.seed)
         observations = dataset.select(ids)
+        if facepoints:
+            if ids != all_ids:
+                raise ValueError("Facepoints paired experiment requires all audited IDs in order")
         source_info = {
             "source": str(args.dense_input), "schema": schema.identifier, "schema_version": schema.version,
             "provider": dataset.provider, "provider_version": dataset.provider_version,
             "asset_sha256": dataset.asset.sha256, "correspondences_sha256": digest_json(mapping.to_record()),
             "selected": len(ids), "failed_extractions": sum(attempt.error is not None for attempt in dataset.attempts),
         }
+        if facepoints:
+            source_info.update({"dataset_sha256": dataset.configuration["dataset_sha256"],
+                                "manifest_sha256": file_sha256(args.dense_input / "manifest.json"),
+                                "uncertainty_sha256": file_sha256(args.dense_input / "uncertainty_px.npz")})
     else:
         observations, samples, source_info = _real_input(args, config, dtype, model.reference.device)
     if not observations:
@@ -255,6 +282,10 @@ def _run(args):
     with publish_directory(args.output, completion="result.json") as stage:
         if mapping is not None:
             write_json(stage / "dense_correspondences.json", mapping.to_record())
+        if uncertainty is not None:
+            np.savez_compressed(stage / "uncertainty_px.npz", std=uncertainty)
+            write_json(stage / "uncertainty.json", {"observation_ids": list(result.observation_ids),
+                       "unit": "pixels", "sha256": file_sha256(stage / "uncertainty_px.npz")})
         if result.final is not None:
             if args.neutral_mesh:
                 write_neutral_mesh(stage / "neutral.obj", model, result)

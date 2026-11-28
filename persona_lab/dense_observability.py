@@ -206,7 +206,14 @@ def analyze_jacobians(model, jacobians, point_regions, camera_mode, threshold):
         after_pc, basis = _metric(after_camera[:, identity_dim:], rows_per_view[index],
                                   threshold, svd, expression_groups)
         _save_subspace(nulls, f"expression_view_{index}_after_pose_camera", after_pc, basis)
-        expression_records.append({"before_nuisance": fixed, "after_pose_camera": after_pc})
+        expression_records.append({
+            "before_nuisance": fixed | {"native_groups": {
+                group: _metric(e[:, indices], rows_per_view[index], threshold, svd)[0]
+                for group, indices in expression_groups}},
+            "after_pose_camera": after_pc | {"native_groups": {
+                group: _metric(after_camera[:, identity_dim:][:, indices], rows_per_view[index], threshold, svd)[0]
+                for group, indices in expression_groups}},
+        })
 
     joint = _stack_views(identity, expression)
     joint_after = _stack_views(*map(list, zip(*after_camera_blocks, strict=True)))
@@ -221,8 +228,26 @@ def analyze_jacobians(model, jacobians, point_regions, camera_mode, threshold):
     }, nulls
 
 
+def study_budgets(name, point_count, sparse_count, facepoints_count=None):
+    """Do not truncate Facepoints to an anatomically biased prefix of 68 slots."""
+    if name == "facepoints620_native_oracle":
+        if point_count != 620:
+            raise ValueError("Facepoints study requires all 620 slots")
+        return [("natural", point_count)]
+    budgets = [("matched", sparse_count)] if point_count == sparse_count else [("natural", point_count)]
+    if point_count > sparse_count:
+        budgets.append(("matched", sparse_count))
+    if name == "gnm_oracle" and facepoints_count is not None:
+        if point_count < facepoints_count:
+            raise ValueError("Oracle reference must include at least 620 points for the matched comparison")
+        if point_count > facepoints_count:
+            budgets.append(("facepoints_matched", facepoints_count))
+    return budgets
+
+
 @torch.no_grad()
-def run_study(model, output, *, seeds, views, reference_count, column_batch, threshold, mapped=None):
+def run_study(model, output, *, seeds, views, reference_count, column_batch, threshold, mapped=None,
+              facepoints=None):
     """Evaluate paired ground-truth GNM states with an explicitly declared point budget."""
     if model.reference.dtype != torch.float64 or reference_count < len(DFL_TO_GNM.entries):
         raise ValueError("The FP64 reference requires at least the sparse landmark point budget")
@@ -246,6 +271,22 @@ def run_study(model, output, *, seeds, views, reference_count, column_batch, thr
             raise ValueError("Mapped synthetic diagnostics need native locations without unmeasured visibility restrictions")
         representations.append(("mediapipe_mapped_oracle", bound.sparse_geometry(model),
                                 tuple(mapped.schema.points[index].region for index in bound.slots)))
+    facepoints_bound = None
+    if facepoints is not None:
+        from .facepoints_contract import FACEPOINTS_POINTS_SHA256
+        if (facepoints.source_sha256 != FACEPOINTS_POINTS_SHA256
+                or facepoints.schema.identifier != "facepoints-620-dfl"
+                or len(facepoints.entries) != 620
+                or sum(entry.duplicate_of is not None for entry in facepoints.entries) != 11
+                or any(entry.minimum_visibility is not None for entry in facepoints.entries)):
+            raise ValueError("Require the complete published Facepoints definition without visibility restrictions")
+        facepoints_bound = facepoints.bind(model)
+        if facepoints_bound.slots != tuple(range(620)):
+            raise ValueError("Facepoints study requires all 620 ordered slots")
+        if reference_count < 620:
+            raise ValueError("Oracle reference must include at least 620 points for the matched comparison")
+        representations.append(("facepoints620_native_oracle", facepoints_bound.sparse_geometry(model),
+                                tuple(point.region for point in facepoints.schema.points)))
     studies = []
     head_index = tuple(model.head.joint_names).index("head")
     with publish_directory(output, completion="report.json") as stage:
@@ -266,12 +307,9 @@ def run_study(model, output, *, seeds, views, reference_count, column_batch, thr
                     if not ((pixels >= 0) & (pixels < pixels.new_tensor((size.width, size.height)))).all():
                         raise ValueError(f"Oracle points left the raster in seed {seed}, {name}, view {view}")
                     jacobians.append(jacobian)
-                budgets = [("matched", sparse_count)] if len(regions) == sparse_count else [
-                    ("natural", len(regions))
-                ]
-                if len(regions) > sparse_count:
-                    budgets.append(("matched", sparse_count))
-                elif len(regions) < sparse_count:
+                budgets = study_budgets(name, len(regions), sparse_count,
+                                        620 if facepoints_bound is not None else None)
+                if name == "mediapipe_mapped_oracle" and len(regions) < sparse_count:
                     blockers["mediapipe_matched_budget"] = "Fewer reviewed locations than the 68-point budget"
                 for budget, count in budgets:
                     for camera in ("known", "estimated"):
@@ -298,6 +336,22 @@ def run_study(model, output, *, seeds, views, reference_count, column_batch, thr
                 "ordered_mapped_point_ids": [mapped.entries[index].point_id for index in bound.slots],
                 "path": "mapped_correspondences.json",
             }
+        facepoints_record = None
+        if facepoints_bound is not None:
+            from .facepoints_inference import REVISION
+            record = facepoints.to_record()
+            write_json(stage / "facepoints_correspondences.json", record)
+            facepoints_record = {
+                "schema": facepoints.schema.identifier, "schema_version": facepoints.schema.version,
+                "source_sha256": facepoints.source_sha256, "release_revision": REVISION,
+                "sha256": digest_json(record), "path": "facepoints_correspondences.json",
+                "ordered_point_ids": list(facepoints.schema.point_ids),
+                "slots": 620, "distinct_definitions": 609,
+                "aliases": {entry.point_id: entry.duplicate_of for entry in facepoints.entries
+                            if entry.duplicate_of is not None},
+                "visibility": "unavailable; all 620 fixed native targets, including hidden anatomy",
+                "weighting": "unit observation weights; no detector uncertainty or predictions used",
+            }
         write_json(stage / "report.json", {
             "format": "personalab-full-native-observation-study-v1",
             "model": model.metadata, "seeds": list(seeds), "views": views,
@@ -309,6 +363,10 @@ def run_study(model, output, *, seeds, views, reference_count, column_batch, thr
             "estimated_camera_gauge": "same state; local head rotation, relative camera XY, log depth and log focal",
             "fixed_in_both": "principal point, camera rotation, GNM root translation and non-head joint rotations",
             "visibility": "oracle locations include hidden surfaces; visibility is unavailable",
+            "native_group_rank_convention": (
+                "Rank of group columns after indicated nuisance elimination; other columns in the same "
+                "identity/expression block are held fixed, not marginalized."
+            ),
             "nullspace_convention": (
                 "Rows are native directions. __null_basis spans the nullspace. For __observable_basis Q, "
                 "x - Q.T @ (Q @ x) projects onto the nullspace. Joint columns are identity followed by "
@@ -316,6 +374,7 @@ def run_study(model, output, *, seeds, views, reference_count, column_batch, thr
             ),
             "elapsed_seconds": perf_counter() - start, "peak_process_rss_bytes": peak_rss_bytes(),
             "mapped_correspondences": mapped_record,
+            "facepoints_correspondences": facepoints_record,
             "blockers": blockers, "studies": studies,
         })
 
@@ -332,15 +391,21 @@ def main(argv=None):
     parser.add_argument("--rank-threshold", type=float, default=1e-8)
     parser.add_argument("--mapping", type=Path)
     parser.add_argument("--mapped-schema", choices=SCHEMAS)
+    parser.add_argument("--facepoints-release", type=Path,
+                        help="Pinned Facepoints release directory; no inference outputs required")
     args = parser.parse_args(argv)
     try:
         if (args.mapping is None) != (args.mapped_schema is None):
             raise ValueError("--mapping and --mapped-schema must be supplied together")
         model = load_benchmark_model(args.model_file, dtype="float64", device=args.device)
         mapping = None if args.mapping is None else load_correspondences(args.mapping, SCHEMAS[args.mapped_schema])
+        facepoints = None
+        if args.facepoints_release is not None:
+            from .facepoints_audit import load_published_definition
+            facepoints = load_published_definition(model, args.facepoints_release)
         run_study(model, args.output, seeds=(42, 43, 44) if args.seed is None else tuple(args.seed),
                   views=args.views, reference_count=args.reference_points, column_batch=args.jacobian_columns,
-                  threshold=args.rank_threshold, mapped=mapping)
+                  threshold=args.rank_threshold, mapped=mapping, facepoints=facepoints)
     except (OSError, ValueError, RuntimeError) as error:
         parser.exit(1, f"{parser.prog}: {error}\n")
 
