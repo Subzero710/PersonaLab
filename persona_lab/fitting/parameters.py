@@ -154,8 +154,9 @@ def resolve_selection(model, config: FitConfig) -> ParameterSelection:
     identity = resolve_identity_coefficients(head, config.train_identity, config.fixed_identity)
     expression = _select(expression_names, gnm_utils.expression_regions_indices(head),
                          config.train_expression, config.fixed_expression)
-    if len(expression) == head.expression_dim and config.expression_weight == 0:
-        raise ValueError("Training the complete expression basis requires positive regularization")
+    if (len(expression) == head.expression_dim and config.expression_weight == 0
+            and not config.lm.fp64_square_root):
+        raise ValueError("Training the complete expression basis requires positive regularization or explicit FP64 square-root LM")
     joints = ("head",) if config.train_head else ()
     return ParameterSelection(
         identity, expression, joints, config.train_root,

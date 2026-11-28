@@ -144,8 +144,9 @@ def fit_identity(model, observations, config=None, *, initial=None, progress=Non
     selection = resolve_selection(model, config)
     geometry = None
     if data.surface is not None:
-        if len(selection.identity) == model.head.identity_dim or len(selection.expression) == model.head.expression_dim:
-            raise ValueError("Dense fitting requires a restricted native parameter selection")
+        if (len(selection.identity) == model.head.identity_dim
+                or len(selection.expression) == model.head.expression_dim) and not config.lm.fp64_square_root:
+            raise ValueError("Complete native dense fitting requires explicit FP64 square-root LM")
         geometry = data.surface.sparse_geometry(model)
     initial_state, choices = initialize(model, data, config, initial, geometry=geometry)
     parameters = FittingParameters(model, data, initial_state, selection, config, geometry=geometry)

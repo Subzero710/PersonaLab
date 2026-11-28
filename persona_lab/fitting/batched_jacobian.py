@@ -12,6 +12,7 @@ from .precise_projection import perspective_residual
 from .parameters import InvalidGeometry
 from . import precision_geometry as pg
 from .losses import _landmark_residuals, project_landmark_batches
+from .jacobian_columns import independent_column_jacobian
 
 
 def _require_supported(parameters, layout):
@@ -147,6 +148,11 @@ def batch_jacobian(data, parameters, layout, position, start, stop, *, legacy_ab
         normalized, _ = residual_fp32_batch(data, parameters, start, stop, values)
     weights = (data.weights[start:stop] / data.weight_sum).sqrt()
     residual = (normalized * weights[..., None]).flatten(1)
+    if parameters.config.lm.jacobian_columns is not None:
+        jacobian = independent_column_jacobian(residual, point, parameters.config.lm.jacobian_columns)
+        if not bool(torch.isfinite(residual).all() & torch.isfinite(jacobian).all()):
+            raise FloatingPointError("Nonfinite batched residual or Jacobian")
+        return residual.detach(), jacobian
     summed = residual.sum(0)
     rows = parameters.config.lm.jacobian_rows
     m = summed.numel()

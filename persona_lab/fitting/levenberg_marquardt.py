@@ -11,6 +11,7 @@ from .parameters import FOCAL_PARAMETERS, InvalidGeometry, PARAMETER_GROUPS, SHA
 from .schur import BlockVector, NormalBlocks, column_scales, damped_schur_step
 from .square_root import SquareRootBlocks, square_root_step
 from .batched_jacobian import batch_jacobian, residual_fp32_batch, residual_fp64_batch
+from .jacobian_columns import independent_column_jacobian
 
 
 def _lm_norm(*values):
@@ -100,6 +101,9 @@ def observation_jacobian(data, parameters, layout, base, position, index):
     residual = observation_residual(data, parameters, layout, base, position, index, point)
     if not torch.isfinite(residual).all():
         raise FloatingPointError("Nonfinite landmark residual at the accepted state")
+    if parameters.config.lm.jacobian_columns is not None:
+        return residual.detach(), independent_column_jacobian(
+            residual, point, parameters.config.lm.jacobian_columns)
     count = residual.numel()
     jacobian = residual.new_empty((count, point.numel()))
     rows = parameters.config.lm.jacobian_rows

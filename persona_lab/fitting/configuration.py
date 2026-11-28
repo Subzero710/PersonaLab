@@ -104,6 +104,9 @@ class LevenbergMarquardtConfig:
     arithmetic_dtype: str = "float64"
     fp32_forward: str = "projection"
     fp64_square_root: bool = False
+    # None retains historical reverse-mode residual rows. Explicit positive value
+    # selects reverse-over-reverse AD columns for native FP64 square-root LM.
+    jacobian_columns: int | None = None
 
     @property
     def uses_square_root(self):
@@ -118,6 +121,10 @@ class LevenbergMarquardtConfig:
             raise ValueError("Compensated geometry requires an explicit FP32 LM configuration")
         if self.arithmetic_dtype not in ("float32", "float64"):
             raise ValueError("LM arithmetic_dtype must be float32 or float64")
+        if self.jacobian_columns is not None:
+            _integer(self.jacobian_columns, "Jacobian column batch", 1)
+            if not self.fp64_square_root:
+                raise ValueError("Jacobian columns require explicit native FP64 square-root LM")
         for name in ("max_trials", "jacobian_rows"):
             _integer(getattr(self, name), name, 1)
         for name in (
@@ -252,6 +259,8 @@ class FitConfig:
     def to_dict(self):
         """Keep the established fixed-focal configuration representation."""
         options = asdict(self)
+        if self.lm.jacobian_columns is None:
+            del options["lm"]["jacobian_columns"]
         if self.lm.fp32_forward == "projection":
             del options["lm"]["fp32_forward"]
         if not self.lm.fp64_square_root:
