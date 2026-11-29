@@ -1,6 +1,6 @@
 """Differentiable projection into a raster with OpenCV camera axes."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 from torch import Tensor
@@ -93,6 +93,16 @@ def camera_position(rotation: Tensor, translation: Tensor) -> Tensor:
     position = -(_rotation_matrix(rotation).mT @ translation[..., None]).squeeze(-1)
     _validate_tensor(position, "World-space camera position", (3,))
     return position
+
+
+def compensate_world_translation(camera: Camera, displacement: Tensor) -> Camera:
+    """Keep the projection invariant when all world points move by one vector."""
+    _camera_batch(camera, displacement)
+    _validate_tensor(displacement, "World translation", (3,), like=camera.rotation)
+    shift = (_rotation_matrix(camera.rotation) @ displacement[..., None]).squeeze(-1)
+    if isinstance(camera, PerspectiveCamera):
+        return replace(camera, translation=camera.translation - shift)
+    return replace(camera, translation=camera.translation - camera.scale[..., None] * shift[..., :2])
 
 
 def project(points: Tensor, camera: Camera) -> Tensor:

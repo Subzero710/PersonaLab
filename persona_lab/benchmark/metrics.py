@@ -100,15 +100,20 @@ def fixed_coefficient_error(initial, truth, names, trainable):
     }
 
 
-def vertex_errors(estimated, ground_truth):
+def vertex_errors(estimated, ground_truth, *, detailed=False):
     """Compare matching (V, 3) positions in meters without any alignment."""
     if np.ndim(estimated) != 2 or np.shape(estimated)[-1] != 3 or len(estimated) == 0:
         raise ValueError("Expected a nonempty (V, 3) array of corresponding vertices")
     distances = _distance(estimated, ground_truth)
-    return {
+    result = {
         "mean_m": float(np.mean(distances)), "rms_m": _rms(distances),
         "max_m": float(np.max(distances)), "vertex_count": len(distances),
     }
+    if detailed:
+        result.update({f"{name}_m": float(value) for name, value in zip(
+            ("median", "p90", "p95", "p99"), np.quantile(distances, (.5, .9, .95, .99)), strict=True)})
+        result.update({key[:-2] + "_mm": 1000.0 * value for key, value in tuple(result.items()) if key.endswith("_m")})
+    return result
 
 
 def neutral_geometry_errors(model, identity, truth):
@@ -154,6 +159,43 @@ def reprojection_errors(estimated, ground_truth, valid):
     for index, distance in zip(np.flatnonzero(valid), distances, strict=True):
         errors[index] = float(distance)
     return summarize_pixels(distances, len(valid)) | {"per_landmark_px": errors}
+
+
+def native_coefficient_errors(estimate, truth, names, *, trainable, regions):
+    """Reuse the native coefficient reductions while retaining every signed error."""
+    errors = _difference(estimate, truth)
+    if errors.ndim not in (1, 2) or errors.shape[-1] != len(names):
+        raise ValueError("Native coefficient metrics require one ordered vector or a batch of them")
+    a, b = np.atleast_2d(estimate), np.atleast_2d(truth)
+    metrics = [grouped_coefficient_errors(x, y, names, trainable=trainable, regions=regions)
+               for x, y in zip(a, b, strict=True)]
+    pooled = {key: pool_coefficient_errors([row[key] for row in metrics]) for key in metrics[0]}
+    return pooled | {"signed_errors_native_order": errors.tolist(),
+                     "per_observation": metrics if errors.ndim == 2 else None}
+
+
+def native_vertex_errors(model, estimate, truth):
+    """Unaligned distances for all native vertices and documented group memberships."""
+    if np.shape(estimate) != (model.head.num_vertices, 3):
+        raise ValueError("Complete native geometry requires the full homologous mesh")
+    groups = {}
+    weights = model.head.vertex_groups.detach().cpu().numpy()
+    for name, values in zip(model.head.vertex_group_names, weights, strict=True):
+        mask = values > 0
+        groups[name] = vertex_errors(estimate[mask], truth[mask], detailed=True) if mask.any() else None
+    return {"full": vertex_errors(estimate, truth, detailed=True), "groups": groups, "group_weight_threshold": 0.0}
+
+
+def projection_summary(estimate, truth, valid):
+    """Summarize Euclidean pixel errors over explicitly eligible homologous locations."""
+    estimate, truth, valid = np.asarray(estimate), np.asarray(truth), np.asarray(valid)
+    if (estimate.ndim != 2 or estimate.shape[-1] != 2 or estimate.shape != truth.shape
+            or valid.shape != (len(estimate),) or valid.dtype != np.bool_):
+        raise ValueError("Reprojection requires paired (points, 2) pixels and one boolean per point")
+    distances = _distance(estimate[valid], truth[valid])
+    return summarize_pixels(distances, len(valid)) | {
+        "max_px": float(distances.max()) if len(distances) else None,
+    }
 
 
 def rotation_errors_deg(estimated, ground_truth):

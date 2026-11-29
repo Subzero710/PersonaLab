@@ -7,34 +7,46 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import uuid
 from time import perf_counter
 
 from gnm.shape import gnm_utils
 import numpy as np
+import torch
 
 from ..camera import PerspectiveCamera
-from ..fitting import FitConfig, FitInitialization, ObservationInitialization, Stage, fit_identity
+from ..dense_reference import oracle_definition
+from ..facepoints_audit import load_published_definition
+from ..gnm_geometry import root_translation_probe
+from ..fitting import FitConfig, FitInitialization, ObservationInitialization, Stage, fit_identity, load_result
 from ..fitting.configuration import SOLVERS, LevenbergMarquardtConfig
-from ..fitting.monitoring import optimization_record, peak_rss_bytes
-from ..fitting.observability import identity_observability
-from ..fitting.results import FAILED_STATUSES
+from ..fitting.monitoring import OperationTimings, optimization_record, peak_rss_bytes
+from ..fitting.observability import identity_observability, native_observability
+from ..fitting.observations import prepare_observations
+from ..fitting.parameters import TensorState
+from ..fitting.results import ARRAY_FIELDS, FAILED_STATUSES, FitState, _write_result
 from . import camera_calibration, focal_convergence, focal_estimation, focal_scalability, scalability_report
-from .configuration import _parse_device, resolve_config
-from .dataset import camera_from_record, camera_to_record, load_dataset
-from .evaluate import _pool_expression, _pool_reprojection, _score_observation
+from .configuration import _parse_device, native_cases, resolve_config
+from .dataset import camera_from_record, camera_to_record, load_dataset, native_input_arrays, native_problem
+from .evaluate import _pool_expression, _pool_reprojection, _score_observation, evaluate_native_state
 from .full_native_camera import (
     STUDY as CAMERA_STUDY,
     add_observation_details, camera_protocol, case_matrix, classify_compatibility, coefficient_floor,
     final_gradient, fitted_camera_prediction, historical_comparison, summarize as summarize_camera_study,
 )
-from .generate import generate_dataset
+from .generate import generate_dataset, native_subject
 from .metrics import (
     METRIC_UNITS, fixed_coefficient_error, grouped_coefficient_errors, neutral_geometry_errors,
 )
 from .model import load_benchmark_model
+from .residual_precision import native_linearization_equivalence
 from .predictions import ObservationPrediction, SubjectPrediction
 from .scalability_cases import COUNTS as V6_COUNTS, PARENT_SIZE, PRIMARY_BATCH_SIZE, STUDY as SCALABILITY_STUDY
-from .storage import json_bytes, read_json, write_json
+from .scalability_monitoring import CaseMeasurements, StudyInterrupted, native_study_source, stream_progress, study_signals
+from .storage import (
+    digest_arrays, digest_json, exclusive_study, json_bytes, package_study, publish_directory,
+    publish_receipt, read_json, verify_receipt, write_json, write_json_atomic,
+)
 
 
 COUNTS = (1, 5, 10, 25, 50, 100)
@@ -197,7 +209,9 @@ def _compatibility(model, truth, fit, groups):
         expression = fixed_coefficient_error(
             initial.expression[i], arrays["expression"][i], expression_names, train_expression,
         )
-        outside = np.abs(arrays["expression"][i]) > fit.config.expression_limit
+        limit = fit.config.expression_limit
+        outside = (np.abs(arrays["expression"][i]) > limit if limit is not None
+                   else np.zeros_like(arrays["expression"][i], dtype=bool))
         bounded = [name for name, mask in zip(expression_names, outside & train_columns, strict=True) if mask]
         joints = [
             name for name, fixed, a, b in zip(
@@ -920,13 +934,482 @@ def _run_scalability(args, parser):
         parser.error(str(error))
 
 
+_NATIVE_STUDIES = ("smoke", "defects", "scalability", "mandatory", "jacobian-pilot", "extended", "configured")
+_NATIVE_FORMAT = "personalab-native-fitting-study-v1"
+
+
+def _native_case_config(case, iterations, batch_size, row_compression):
+    known = case.camera.startswith("known")
+    weak = case.camera.endswith("weak-perspective")
+    focal = "fixed" if known or weak else ("shared" if case.camera.endswith("shared-focal") else "per-observation")
+    fixed = case.variables == "identity"
+    groups = ("identity",) if fixed else (("expression", "pose") if case.variables == "held-out"
+                                           else ("identity", "expression", "pose"))
+    if not known:
+        groups += ("camera",)
+    lm = LevenbergMarquardtConfig(fp64_square_root=True, row_compression=row_compression,
+        jacobian_rows=case.differentiation_batch if case.jacobian == "rows" else 8,
+        jacobian_columns=case.differentiation_batch if case.jacobian == "columns" else None,
+        native_step_tolerance=1e-7, scaled_gradient_tolerance=1e-12)
+    config = FitConfig(camera_mode="known" if known else "estimated",
+        camera_model=None if known else ("weak-perspective" if weak else "perspective"),
+        focal_mode=focal, initial_focal_factor=None if focal == "fixed" else 1.5,
+        train_identity=() if case.variables == "held-out" else ("all",),
+        train_expression=() if fixed else ("all",), train_joints=() if fixed else case.joints,
+        expression_limit=None, identity_weight=0., expression_weight=0., pose_weight=0., camera_weight=0.,
+        retain_failed_state=True, batch_size=batch_size, lm=lm, log_every=1,
+        stages=(Stage("joint", iterations, groups, 0.02),))
+    return replace(config, **case.fit_options)
+
+
+def _native_definitions(model, cases, release):
+    definitions = {"dfl68": None, "oracle620": oracle_definition(model, 620),
+                   "oracle2048": oracle_definition(model, 2048)}
+    if definitions["oracle620"].entries != definitions["oracle2048"].entries[:620]:
+        raise ValueError("The deterministic Oracle620 mapping differs from the Oracle2048 prefix")
+    if any(case.representation == "facepoints620" and not case.blocked_reason for case in cases):
+        if release is None:
+            raise ValueError("Facepoints620 cases require the pinned --facepoints-release")
+        definitions["facepoints620"] = load_published_definition(model, release)
+    return definitions
+
+
+def _native_plan(model, cases, definitions, args, provenance):
+    computed, plans = {}, []
+    def prepare(case, training=None):
+        values = asdict(case)
+        effective = {key: value for key, value in values.items() if key not in
+                     ("label", "scope", "at", "perturbation", "blocked_reason", "repetition", "warmup",
+                      "hypothetical", "joint_parameter_limit", "evaluate_visibility")}
+        signature = digest_json(effective)
+        if signature not in computed:
+            config = _native_case_config(case, args.native_iterations, args.native_batch_size, args.native_row_compression)
+            print(f"Planning {case.representation}, seed {case.seed}, {case.views} views, {case.variables}", flush=True)
+            computed[signature] = native_problem(model, case, definitions[case.representation], config,
+                                                  provenance, training=training)
+        problem = computed[signature]
+        identity = problem.fit_identity
+        if identity is not None:
+            identity = identity | {"timing_repetition": case.repetition, "warmup": case.warmup}
+        return replace(problem, case=case, fit_identity=identity)
+    for case in cases:
+        if case.blocked_reason:
+            plans.append((case, None, None))
+        elif case.variables == "held-out":
+            training = prepare(replace(case, label="B", variables="joint"))
+            plans.append((case, prepare(case, training), training))
+        else:
+            plans.append((case, prepare(case), None))
+    unique = set()
+    diagnostic = set()
+    numbered_repetitions = 0
+    manifest = []
+    for case, problem, training in plans:
+        fit_id = None if problem is None or problem.fit_identity is None else digest_json(problem.fit_identity)
+        training_id = None if training is None else digest_json(training.fit_identity)
+        reused = fit_id in unique if fit_id is not None else False
+        if fit_id is not None:
+            unique.add(fit_id)
+        if training_id is not None:
+            unique.add(training_id)
+        reused_diagnostics = 0
+        if fit_id and case.scope != "none":
+            for at in case.at:
+                key = (fit_id, case.scope, at, case.perturbation, case.hypothetical, case.joint_parameter_limit)
+                reused_diagnostics += key in diagnostic
+                diagnostic.add(key)
+        if case.repetition is not None and not case.warmup:
+            numbered_repetitions += 1
+        manifest.append({"configuration": asdict(case), "fit_id": fit_id, "training_fit_id": training_id,
+            "planned_input_id": None if problem is None else digest_json(problem.inputs),
+            "reused_fit": reused, "reused_diagnostics": reused_diagnostics})
+    counts = {"case_rows": len(manifest), "unique_planned_fits": len(unique),
+              "deferred_held_out_fit_rows": sum(training is not None for _, _, training in plans),
+              "equivalent_fit_rows": sum(item["reused_fit"] for item in manifest),
+              "unique_planned_diagnostics": len(diagnostic),
+              "reused_diagnostic_rows": sum(item["reused_diagnostics"] for item in manifest),
+              "timing_repetitions": numbered_repetitions,
+              "missing_requirements": [case.blocked_reason for case, _, _ in plans if case.blocked_reason]}
+    return plans, {"format": _NATIVE_FORMAT, "source": provenance, "counts": counts, "cases": manifest}
+
+
+_NATIVE_FIT_FILES = ("result.json", "parameters.npz", "inputs.json", "measurements.npz", "performance.json")
+
+
+def _persist_native_fit(output, model, problem, log):
+    identity = problem.fit_identity
+    identifier = digest_json(identity)
+    destination = output / "fits" / identifier
+    if destination.exists():
+        verify_receipt(destination, identity, _NATIVE_FIT_FILES)
+        return load_result(destination, model=model), identifier, True
+    log(f"Fit {identifier[:12]}: {problem.case.representation}, {problem.case.views} views, seed {problem.case.seed}")
+    profile = CaseMeasurements()
+    profile.device = model.reference.device
+    try:
+        def iteration(item):
+            log(f"  {item.stage} iteration {item.stage_iteration}, objective {item.losses.total:.8g}, "
+                f"RMS {item.reprojection.rms_px:.8g} px, elapsed {item.elapsed_seconds:.3f}s")
+
+        def trial(item):
+            log(f"  trial {item.trial}, iteration {item.stage_iteration}, damping {item.damping:.8g}, "
+                f"{item.reason}, gain {item.acceptance_ratio}")
+
+        result = fit_identity(model, problem.observations, problem.config, initial=problem.initialization,
+            correspondences=problem.definition, progress=iteration, trial_progress=trial, profile=profile)
+        actual_initial = {name: getattr(result.initial, name) for name in ARRAY_FIELDS}
+        if (digest_arrays(actual_initial) != identity["initial_parameters_sha256"]
+                or json_bytes([camera_to_record(camera) for camera in result.initial.cameras])
+                != json_bytes(identity["initial_cameras"])):
+            raise ValueError("The production fit initialized outside the declared computation identity")
+        profile.start("fit_serialization")
+        with publish_directory(destination, completion="receipt.json") as stage:
+            _write_result(stage, result)
+            data = prepare_observations(problem.observations, model.reference, problem.config, model=model,
+                                        correspondences=problem.definition)
+            arrays = native_input_arrays(problem.truth, problem.clean, data)
+            if digest_arrays(arrays) != problem.inputs["input_arrays_sha256"]:
+                raise ValueError("Effective native fit inputs changed during the calculation")
+            np.savez_compressed(stage / "measurements.npz", **arrays)
+            write_json(stage / "inputs.json", problem.inputs | {
+                "correspondences": None if problem.definition is None else problem.definition.to_record(),
+            })
+            timing, memory = profile.finish()
+            profile = None
+            write_json(stage / "performance.json", {"seconds": timing, "memory": memory})
+            publish_receipt(stage, identity, _NATIVE_FIT_FILES)
+    finally:
+        if profile is not None:
+            profile.finish()
+    log(f"  fit {result.status}, {timing['total_case_seconds']:.3f}s, CUDA allocated "
+        f"{memory['cuda_peak_allocated_bytes']}, reserved {memory['cuda_peak_reserved_bytes']}")
+    return result, identifier, False
+
+
+def _native_spectrum_artifact(output, model, problem, fit, fit_id, at, log):
+    identity = {"fit_id": fit_id, "scope": problem.case.scope, "at": at, "perturbation": problem.case.perturbation,
+                "hypothetical": problem.case.hypothetical, "joint_parameter_limit": problem.case.joint_parameter_limit}
+    identifier = digest_json(identity)
+    path = output / "diagnostics" / identifier
+    if path.exists():
+        verify_receipt(path, identity, ("observability.json",))
+        return {"status": "completed", "id": identifier, "reused": True}
+    if ((at != "truth" and getattr(fit, at) is None) or not any(stage.active_groups for stage in fit.stages)):
+        return {"status": "unavailable", "reason": fit.reason, "id": None}
+    measurements = CaseMeasurements()
+    measurements.device = model.reference.device
+    operations = OperationTimings(model.reference.device)
+    measurements.start(f"{at}_observability")
+    try:
+        truth = FitState.from_tensors(TensorState(
+            identity=problem.truth.identity,
+            expression=problem.truth.expressions,
+            rotations=problem.truth.rotations,
+            translation=problem.truth.translations,
+            cameras=problem.truth.cameras,
+        ))
+        spectrum = native_observability(model, problem.observations, fit, at=at, scope=problem.case.scope,
+            correspondences=problem.definition, truth=truth, perturbation=problem.case.perturbation,
+            hypothetical=problem.case.hypothetical, joint_parameter_limit=problem.case.joint_parameter_limit,
+            operations=operations, progress=lambda count, total, key: log(f"  {at} observation {count}/{total}: {key}"))
+        timing, memory = measurements.finish()
+        measurements = None
+        payload = {"diagnostics": spectrum, "seconds": timing, "memory": memory, "operations": operations.record()}
+        with publish_directory(path, completion="receipt.json") as stage:
+            write_json(stage / "observability.json", payload)
+            publish_receipt(stage, identity, ("observability.json",))
+    finally:
+        if measurements is not None:
+            measurements.finish()
+    log(f"  {at} diagnostics {timing['total_case_seconds']:.3f}s, CUDA allocated "
+        f"{memory['cuda_peak_allocated_bytes']}, reserved {memory['cuda_peak_reserved_bytes']}")
+    return {"status": "completed", "id": identifier, "reused": False}
+
+
+def _native_evaluation_artifact(output, model, problem, fit, fit_id, definitions):
+    refs = {name: definitions[name] for name in ("oracle620", "oracle2048")}
+    visibility = problem.case.visibility == "fixed_surface" or problem.case.evaluate_visibility
+    identity = {"fit_id": fit_id, "metrics_format": "personalab-native-recovery-metrics-v1", "visibility": visibility,
+        "references": {key: digest_json(definition.to_record()) for key, definition in refs.items()}}
+    identifier = digest_json(identity)
+    path = output / "evaluation" / identifier
+    if path.exists():
+        verify_receipt(path, identity, ("metrics.json",))
+        return {"status": "completed", "id": identifier, "reused": True}
+    visibility_cache = {}
+    metrics = {at: evaluate_native_state(model, problem.truth, fit, getattr(fit, at),
+                problem.observations, problem.clean, correspondences=problem.definition,
+                reference_definitions=refs, physical_visibility=visibility, visibility_cache=visibility_cache)
+               for at in ("initial", "final")}
+    for snapshot in metrics.values():
+        if snapshot is not None:
+            for observation in snapshot["observations"]:
+                full = observation["full_mesh_reprojection"]
+                if full["valid_count"] + full["excluded_count"] != model.head.num_vertices:
+                    raise ValueError("Full-mesh evaluation did not enumerate the official vertex count")
+    with publish_directory(path, completion="receipt.json") as stage:
+        write_json(stage / "metrics.json", metrics)
+        publish_receipt(stage, identity, ("metrics.json",))
+    return {"status": "completed", "id": identifier, "reused": False}
+
+
+def _native_equivalence_artifact(output, model, problem, fit, fit_id):
+    identity = {"fit_id": fit_id, "phase": "exact_jacobian_linearization"}
+    identifier = digest_json(identity)
+    path = output / "diagnostics" / identifier
+    if path.exists():
+        verify_receipt(path, identity, ("equivalence.json",))
+        result = read_json(path / "equivalence.json")
+        reused = True
+    else:
+        result = native_linearization_equivalence(model, problem.observations, fit, problem.definition)
+        with publish_directory(path, completion="receipt.json") as stage:
+            write_json(stage / "equivalence.json", result)
+            publish_receipt(stage, identity, ("equivalence.json",))
+        reused = False
+    if not result["entrywise_jacobian_equivalent"]:
+        raise ValueError(f"Exact differentiation equivalence check failed, see {path / 'equivalence.json'}")
+    return {"status": "completed", "id": identifier, "reused": reused}
+
+
+def _run_native_plan(args, model, plans, plan, definitions):
+    output = args.output
+    archive_status = None
+    manifest = {"format": _NATIVE_FORMAT, "status": "running", "exit_code": None, "active": None,
+                "archive": None, "source": plan["source"], "cases": []}
+    for case, _, training in plans:
+        stages = {"fit": {"status": "not_run"}, "evaluation": {"status": "not_run"}}
+        if training is not None:
+            stages["training"] = {"status": "not_run"}
+        if case.scope != "none":
+            stages.update({f"observability:{at}": {"status": "not_run"} for at in case.at})
+        if case.warmup:
+            stages["linearization_equivalence"] = {"status": "not_run"}
+        manifest["cases"].append({"configuration": asdict(case), "status": "not_run", "stages": stages})
+    resume = args.native_action == "resume"
+    with exclusive_study(output, resume=resume):
+        plan_path = output / "plan.json"
+        if resume:
+            if json_bytes(read_json(plan_path)) != json_bytes(plan):
+                raise ValueError("Resume requires the original configuration, source, model and measured inputs")
+        else:
+            write_json_atomic(plan_path, plan)
+        attempt_dir = output / "attempts" / uuid.uuid4().hex
+        attempt_dir.mkdir(parents=True)
+        attempt_file = attempt_dir / "manifest.json"
+        log_path = attempt_dir / "progress.log"
+
+        def checkpoint():
+            write_json_atomic(attempt_file, manifest)
+
+        def log(message):
+            stream_progress(log_path, message)
+
+        def stage(index, name, function):
+            row = manifest["cases"][index]
+            row["stages"][name] = {"status": "running"}
+            manifest["active"] = [index, name]
+            checkpoint()
+            start = perf_counter()
+            log(f"  stage {name} starting")
+            result = function()
+            row["stages"][name] = result | {"elapsed_seconds": perf_counter() - start}
+            manifest["active"] = None
+            checkpoint()
+            log(f"  stage {name} {result['status']} in {row['stages'][name]['elapsed_seconds']:.3f}s")
+            return result
+
+        def saved_fit(index, name, problem):
+            cache = {}
+            def run():
+                fit, identifier, reused = _persist_native_fit(output, model, problem, log)
+                cache.update(fit=fit, id=identifier)
+                return {"status": "completed", "fit_status": fit.status, "fit_reason": fit.reason,
+                        "id": identifier, "reused": reused}
+            stage(index, name, run)
+            return cache["fit"], cache["id"]
+
+        checkpoint()
+        log(json_bytes(plan["counts"]).decode("ascii"))
+        try:
+            with study_signals():
+                for index, (case, problem, training) in enumerate(plans):
+                    entry = manifest["cases"][index]
+                    log(f"[{index + 1}/{len(plans)}] {case.label} | {case.representation} | "
+                        f"seed {case.seed} | observations {case.views}")
+                    if case.blocked_reason:
+                        entry.update(status="blocked_missing_authority", reason=case.blocked_reason)
+                        checkpoint()
+                        continue
+                    entry["status"] = "running"
+                    if training is not None:
+                        result, training_id = saved_fit(index, "training", training)
+                        if result.status != "converged":
+                            entry.update(status="blocked_training_fit", reason=result.reason, training_fit_id=training_id)
+                            checkpoint()
+                            continue
+                        frozen = model.tensor(result.final.identity)
+                        problem = native_problem(model, case, problem.definition, problem.config, plan["source"],
+                                                  frozen=frozen, training=training)
+                        if set(result.observation_ids) & set(problem.inputs["ordered_ids"]):
+                            raise ValueError("Held-out observations overlap training identifiers")
+                    fit, identifier = saved_fit(index, "fit", problem)
+                    entry.update(fit_id=identifier, fit_status=fit.status, fit_reason=fit.reason)
+                    if training is not None and fit.final is not None:
+                        if not np.array_equal(fit.initial.identity, fit.final.identity) or not np.array_equal(fit.final.identity, frozen.cpu().numpy()):
+                            raise ValueError("Held-out fitting changed the recovered shared identity")
+                        entry["frozen_identity_verified"] = True
+                    if case.scope != "none":
+                        for at in case.at:
+                            stage(index, f"observability:{at}", lambda: _native_spectrum_artifact(
+                                output, model, problem, fit, identifier, at, log))
+                    if case.warmup:
+                        stage(index, "linearization_equivalence", lambda: _native_equivalence_artifact(
+                            output, model, problem, fit, identifier))
+                    stage(index, "evaluation", lambda: _native_evaluation_artifact(
+                        output, model, problem, fit, identifier, definitions))
+                    entry["status"] = "completed"
+                    checkpoint()
+                if args.native_study == "smoke" and any(row.get("fit_status") != "converged" for row in manifest["cases"]):
+                    manifest.update(status="smoke_failed", exit_code=1)
+                else:
+                    manifest.update(status="completed", exit_code=0)
+        except StudyInterrupted as error:
+            if manifest["active"] is not None:
+                index, name = manifest["active"]
+                manifest["cases"][index]["stages"][name].update(status="interrupted", reason=str(error))
+                manifest["cases"][index]["status"] = "interrupted"
+            else:
+                for item in manifest["cases"]:
+                    if item["status"] == "running":
+                        item["status"] = "interrupted"
+            manifest.update(status="interrupted", exit_code=error.exit_code)
+            log(f"Interrupted by {error}, preserved outputs in {output}")
+            checkpoint()
+            if args.native_archive:
+                try:
+                    with study_signals():
+                        package_study(output, args.native_archive, extra_logs=args.native_validation_logs)
+                    archive_status = {"status": "completed", "path": str(args.native_archive)}
+                except (OSError, ValueError, StudyInterrupted) as failure:
+                    archive_status = {"status": "failed", "reason": str(failure)}
+                log(f"Archive status: {archive_status}")
+        except (OSError, RuntimeError, ValueError, ArithmeticError, MemoryError) as error:
+            if manifest["active"] is not None:
+                index, name = manifest["active"]
+                entry = manifest["cases"][index]
+                entry["stages"][name].update(status="failed", reason=str(error))
+                entry["status"] = "failed"
+            manifest.update(status="failed", exit_code=1, error=f"{type(error).__name__}: {error}")
+            log(manifest["error"])
+        finally:
+            manifest["archive"] = archive_status
+            checkpoint()
+    return manifest["exit_code"]
+
+
+def _native_gauge(model, destination, model_file):
+    from ..coordinates import gnm_to_frontal_axes
+    from ..camera import project
+
+    state = native_subject(model, 42, 1)
+    weak = native_subject(model, 42, 1, camera_model="weak-perspective")
+    args = (model.head, state.identity, state.expressions[0], state.rotations[0], state.translations[0])
+    delta = model.reference.new_tensor([0.012, -0.015, 0.019])
+    pose = gnm_to_frontal_axes(model.head(*args[1:]))
+    perspective = state.cameras[0]
+    a = project(pose, perspective)
+    scale_delta = project(1.25 * pose, replace(perspective, translation=1.25 * perspective.translation)) - a
+    b = project(pose, weak.cameras[0])
+    weak_scale = replace(weak.cameras[0], scale=weak.cameras[0].scale / 1.25)
+    weak_delta = project(1.25 * pose, weak_scale) - b
+    focal_shift = replace(perspective, focal_length=1.01 * perspective.focal_length,
+                          translation=perspective.translation * delta.new_tensor([1., 1., 1.01]))
+    focal_delta = project(pose, focal_shift) - a
+    record = {"model": model.metadata, "device": str(model.reference.device), "dtype": str(model.reference.dtype),
+              "perspective_global_scale_error_px": float(scale_delta.abs().max()),
+              "weak_perspective_global_scale_error_px": float(weak_delta.abs().max()),
+              "joint_focal_depth_perturbation_max_px": float(focal_delta.abs().max())}
+    arrays = {}
+    storage_dtypes = None
+    for name, camera in (("perspective", perspective), ("weak-perspective", weak.cameras[0])):
+        data = root_translation_probe(*args, delta, camera)
+        numeric = {key: value.detach().cpu().numpy() for key, value in data.items() if key != "buffer_dtypes"}
+        arrays.update({f"{name}_{key}": value for key, value in numeric.items()})
+        discrepancy = np.linalg.norm(numeric["vertex_displacement_discrepancy_m"], axis=1)
+        if storage_dtypes is None:
+            with np.load(model_file, allow_pickle=False) as archive:
+                storage_dtypes = {key: str(archive[key].dtype) for key in data["buffer_dtypes"]}
+        record[name] = {"buffer_dtypes": data["buffer_dtypes"], "archive_dtypes": storage_dtypes,
+            "skin_weight_sum_min": float(numeric["skin_weight_sums"].min()),
+            "skin_weight_sum_max": float(numeric["skin_weight_sums"].max()),
+            "max_vertex_discrepancy_m": float(discrepancy.max()),
+            "rms_vertex_discrepancy_m": float(np.sqrt(np.mean(discrepancy**2))),
+            "native_projection_difference_px": float(np.abs(numeric["native_compensated_discrepancy_px"]).max()),
+            "pure_camera_difference_px": float(np.abs(numeric["camera_algebra_discrepancy_px"]).max()),
+            "model_prediction_disagreement_px": float(np.abs(numeric["native_compensated_discrepancy_px"]
+                                                              - numeric["predicted_compensated_discrepancy_px"]).max())}
+    with publish_directory(destination, completion="gauge.json") as stage:
+        np.savez_compressed(stage / "gauge.npz", **arrays)
+        write_json(stage / "gauge.json", record)
+    print(json_bytes(record).decode("ascii"), flush=True)
+
+
+def _run_native(args):
+    if args.native_action == "report":
+        print(json.dumps(scalability_report.native_recovery_report(args.output), indent=2, allow_nan=False), flush=True)
+        return 0
+    if args.native_action == "package":
+        if args.native_archive is None:
+            raise ValueError("Packaging requires a new --native-archive file")
+        with exclusive_study(args.output, resume=True), study_signals():
+            package_study(args.output, args.native_archive, extra_logs=args.native_validation_logs)
+        print(f"Created {args.native_archive}", flush=True)
+        return 0
+    if args.dtype != "float64" or args.model_file is None:
+        raise ValueError("Native fitting requires explicit FP64 and the pinned --model-file")
+    model = load_benchmark_model(args.model_file, dtype=args.dtype, device=args.device)
+    if args.native_action == "gauge":
+        _native_gauge(model, args.output, args.model_file)
+        return 0
+    if (args.native_study is None or args.native_revision is None or not args.native_revision.strip()
+            or min(args.native_iterations, args.native_batch_size, args.native_differentiation_batch) < 1):
+        raise ValueError("Native runs require a declared study and revision, and positive budgets")
+    provenance = native_study_source(model, args.native_revision)
+    cases = native_cases(args)
+    if args.native_study == "scalability" or any(case.parent_views is not None and case.views >= 25 for case in cases):
+        if not args.native_row_compression:
+            raise ValueError("Select --native-row-compression for this declared large-view protocol")
+    definitions = _native_definitions(model, cases, args.facepoints_release)
+    plans, plan = _native_plan(model, cases, definitions, args, provenance)
+    if args.native_action == "plan":
+        with publish_directory(args.output, completion="plan.json") as stage:
+            write_json(stage / "plan.json", plan)
+        print(json.dumps(plan["counts"], indent=2, allow_nan=False), flush=True)
+        return 0
+    return _run_native_plan(args, model, plans, plan, definitions)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, help="create a new study directory")
     parser.add_argument("--model-file")
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--dtype", choices=("float32", "float64"), default="float64")
-    parser.add_argument("--protocol", choices=("historical", "corrected-identity"), default="historical")
+    parser.add_argument("--protocol", choices=("historical", "corrected-identity", "native-recovery"), default="historical")
+    parser.add_argument("--native-action", choices=("plan", "run", "resume", "report", "package", "gauge"))
+    parser.add_argument("--native-study", choices=_NATIVE_STUDIES)
+    parser.add_argument("--native-cases", type=Path)
+    parser.add_argument("--native-revision", help="verified caller-side source revision and patch digest")
+    parser.add_argument("--native-iterations", type=int, default=150)
+    parser.add_argument("--native-batch-size", type=int, default=2)
+    parser.add_argument("--native-jacobian", choices=("rows", "columns"), default="columns")
+    parser.add_argument("--native-differentiation-batch", type=int, default=32)
+    parser.add_argument("--native-row-compression", action="store_true")
+    parser.add_argument("--native-repetitions", type=int)
+    parser.add_argument("--native-archive", type=Path)
+    parser.add_argument("--native-validation-logs", type=Path)
+    parser.add_argument("--facepoints-release", type=Path)
     parser.add_argument("--experiments", choices=tuple("ABCDEFGH"), nargs="+")
     parser.add_argument("--identity-studies", choices=IDENTITY_STUDIES + (
         CAMERA_STUDY, CALIBRATION_STUDY, FOCAL_STUDY, CONVERGENCE_STUDY, SCALABILITY_STUDY,
@@ -970,6 +1453,19 @@ def main(argv=None):
         return 0
     if args.output is None:
         parser.error("--output is required")
+    if args.protocol == "native-recovery":
+        if args.native_action is None:
+            parser.error("--protocol native-recovery requires an explicit --native-action")
+        try:
+            with study_signals():
+                return _run_native(args)
+        except StudyInterrupted as error:
+            print(f"Interrupted by {error}", file=sys.stderr, flush=True)
+            return error.exit_code
+        except (OSError, RuntimeError, ValueError, ArithmeticError) as error:
+            parser.exit(1, f"{parser.prog}: {error}\n")
+    if args.native_action is not None:
+        parser.error("--native-action requires --protocol native-recovery")
     if SCALABILITY_STUDY in (args.identity_studies or ()):
         return _run_scalability(args, parser)
     if args.scalability_primary_only or args.scalability_profile_kernels or args.scalability_precision_forward or args.scalability_fp64_qr or any(getattr(args, name) is not None for name in (

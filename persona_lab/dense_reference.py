@@ -11,6 +11,7 @@ from .benchmark.model import MODEL_SHA256, MODEL_URL
 from .camera import PerspectiveCamera, project
 from .coordinates import ImageSize, gnm_to_frontal_axes
 from .dense_observations import DenseObservation, ImageProvenance, ModelAsset, ObservationPoint, ObservationSchema
+from .geometry_visibility import surface_visibility
 from .surface_correspondences import NativeLocation, SurfaceCorrespondence, SurfaceCorrespondences
 
 
@@ -119,15 +120,18 @@ def oracle_state(model, seed, view_count):
 
 
 @torch.no_grad()
-def oracle_observations(model, definition, seed, state):
+def oracle_observations(model, definition, seed, state, *, known_cameras=True, visibility="oracle",
+                        id_prefix="oracle", complete_raster=False):
     """Generate independent targets by evaluating Google's full mesh once per view."""
     bound = definition.bind(model)
-    if (definition.schema.coordinate_convention != "source_pixels"
-        or len(bound.slots) != len(definition.schema.points)):
-        raise ValueError("Oracle export needs a fully specified source-pixel surface definition")
+    if len(bound.slots) != len(definition.schema.points):
+        raise ValueError("Oracle export needs a fully specified surface definition")
+    if visibility not in ("oracle", "fixed_surface"):
+        raise ValueError("Select oracle or fixed-surface observations explicitly")
     output = []
-    configuration = {"seed": seed, "views": len(state.cameras), "projection": "perspective",
-                     "device": str(model.reference.device), "visibility": "unspecified oracle surface"}
+    configuration = {"seed": seed, "views": len(state.cameras),
+                     "device": str(model.reference.device), "visibility": visibility,
+                     "source": "official GNM full-mesh projection"}
     for index, camera in enumerate(state.cameras):
         vertices = model.head(
             identity=state.identity, expression=state.expressions[index], rotations=state.rotations[index],
@@ -136,12 +140,27 @@ def oracle_observations(model, definition, seed, state):
         pixels = project(gnm_to_frontal_axes(bound.evaluate(vertices)), camera)
         valid = ((pixels >= 0) & (pixels < pixels.new_tensor((camera.image_size.width,
                                                              camera.image_size.height)))).all(dim=-1)
-        identifier = f"oracle:{seed}:{index:04d}"
+        scores = None
+        if visibility == "fixed_surface":
+            slots, anchors = bound.physical_anchors(vertices)
+            if not slots:
+                raise ValueError("The selected representation has no verified surface anchors")
+            surface = surface_visibility(gnm_to_frontal_axes(vertices), model.head.triangles,
+                                         gnm_to_frontal_axes(anchors), camera)
+            scores = pixels.new_full((len(pixels),), -1)
+            raster = pixels.new_tensor((camera.image_size.width, camera.image_size.height))
+            valid = ((pixels + .5 >= 0) & (pixels + .5 < raster)).all(-1)
+            available = surface.in_raster
+            scores[list(slots)] = torch.where(available, surface.visible.to(pixels.dtype), -1)
+            valid = valid & (scores == 1)
+        elif complete_raster and not bool(valid.all()):
+            raise ValueError(f"Oracle truth is outside the raster at seed {seed}, view {index}")
+        identifier = f"{id_prefix}:{seed}:{index:04d}"
         output.append(DenseObservation(
             observation_id=identifier, schema=definition.schema, provider=PROVIDER,
             provider_version=PROVIDER_VERSION, asset=ASSET,
             source=ImageProvenance(identifier, None, camera.image_size, kind="synthetic"),
             extraction=configuration, image_size=camera.image_size, landmarks=pixels,
-            validity=valid, known_camera=camera,
+            validity=valid, visibility=scores, known_camera=camera if known_cameras else None,
         ))
     return tuple(output)

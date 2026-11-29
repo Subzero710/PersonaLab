@@ -1,6 +1,6 @@
 """Scenario definitions and reproducible, independently keyed random streams."""
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 import math
 
 import numpy as np
@@ -89,7 +89,7 @@ def interval(value, name, *, allow_fixed=False):
 
 
 @dataclass(frozen=True, slots=True)
-class Noise:
+class ImageNoise:
     gaussian_px: float = 0
     missing: int = 0
     outliers: int = 0
@@ -101,16 +101,27 @@ class Noise:
             raise ValueError("Gaussian standard deviation must be nonnegative")
         if any(type(n) is not int or n < 0 for n in (self.missing, self.outliers)):
             raise ValueError("Missing and outlier counts must be nonnegative integers")
-        if self.missing + self.outliers > DFL_LANDMARK_COUNT:
-            raise ValueError("Missing and outlier counts exceed 68 slots")
         bounds = interval(self.outlier_radius_px, "Outlier radius", allow_fixed=True)
         object.__setattr__(self, "outlier_radius_px", bounds)
         if not isinstance(self.occlude, (list, tuple)):
             raise ValueError("Occlusion must be a list of anatomical regions")
-        regions = tuple(Region(region).value for region in self.occlude)
+        regions = tuple(self.occlude)
+        if any(not isinstance(region, str) or not region for region in regions):
+            raise ValueError("Occlusion regions must be named strings")
         if len(set(regions)) != len(regions):
             raise ValueError("Occlusion regions must be unique")
         object.__setattr__(self, "occlude", regions)
+
+
+@dataclass(frozen=True, slots=True)
+class Noise(ImageNoise):
+    """Keep the established DFL-specific configuration validation."""
+
+    def __post_init__(self):
+        super(Noise, self).__post_init__()
+        if self.missing + self.outliers > DFL_LANDMARK_COUNT:
+            raise ValueError("Missing and outlier counts exceed 68 slots")
+        object.__setattr__(self, "occlude", tuple(Region(region).value for region in self.occlude))
 
 
 @dataclass(frozen=True, slots=True)
@@ -320,3 +331,199 @@ def resolve_config(scenario="F", **overrides):
         raise ValueError("Generation device must be a string")
     _parse_device(values["device"])
     return GenerationConfig(scenario=scenario, **values)
+
+
+
+NATIVE_REPRESENTATIONS = ("dfl68", "facepoints620", "oracle620", "oracle2048")
+
+
+@dataclass(frozen=True, slots=True)
+class NativeCase:
+    """One explicit reconstruction comparison, with independent diagnostic selections."""
+
+    label: str
+    representation: str
+    seed: int
+    variables: str = "joint"
+    views: int = 3
+    parent_views: int | None = None
+    camera: str = "known-perspective"
+    visibility: str = "oracle"
+    scope: str = "joint"
+    at: tuple[str, ...] = ("initial", "truth", "final")
+    viewpoint: str = "standard"
+    expression_protocol: str = "native"
+    joints: tuple[str, ...] = ("head",)
+    noise: ImageNoise = field(default_factory=ImageNoise)
+    noise_seed: int = 1701
+    initialization_seeds: dict = field(default_factory=dict)
+    region_offsets_px: dict = field(default_factory=dict)
+    region_weights: dict = field(default_factory=dict)
+    fit_options: dict = field(default_factory=dict)
+    perturbation: float | None = None
+    hypothetical: bool = False
+    joint_parameter_limit: int = 2000
+    evaluate_visibility: bool = False
+    jacobian: str = "columns"
+    differentiation_batch: int = 32
+    repetition: int | None = None
+    warmup: bool = False
+    blocked_reason: str | None = None
+
+    def __post_init__(self):
+        if not self.label or not isinstance(self.label, str) or self.representation not in NATIVE_REPRESENTATIONS:
+            raise ValueError("Native cases require a label and a supported observation representation")
+        if self.variables not in ("identity", "joint", "held-out") or self.camera not in (
+                "known-perspective", "known-weak-perspective", "estimated-weak-perspective",
+                "estimated-perspective", "estimated-shared-focal"):
+            raise ValueError("Unsupported native coordinate or camera configuration")
+        if self.visibility not in ("oracle", "fixed_surface") or self.scope not in ("joint", "identity-local", "none"):
+            raise ValueError("Unknown visibility or diagnostic scope")
+        if self.scope != "none" and (not self.at or set(self.at) - {"initial", "truth", "final"}
+                                     or len(set(self.at)) != len(self.at)):
+            raise ValueError("Native diagnostics require distinct declared states")
+        if type(self.hypothetical) is not bool or type(self.evaluate_visibility) is not bool:
+            raise ValueError("Hypothetical coordinates and visibility evaluation require explicit booleans")
+        if type(self.joint_parameter_limit) is not int or self.joint_parameter_limit < 1:
+            raise ValueError("The joint diagnostic parameter limit must be positive")
+        if self.perturbation is not None and (self.scope != "joint" or finite_number(self.perturbation, "Perturbation") <= 0):
+            raise ValueError("Positive finite perturbations require joint diagnostics")
+        if self.variables == "identity" and not self.camera.startswith("known"):
+            raise ValueError("Fixed-nuisance identity fitting requires known cameras")
+        if self.representation == "dfl68" and self.visibility != "oracle":
+            raise ValueError("DFL68 is defined as an oracle control for native recovery")
+        if type(self.views) is not int or self.views < 1 or (self.parent_views is not None and
+            (type(self.parent_views) is not int or self.parent_views < self.views)):
+            raise ValueError("Native cases require positive views and a containing parent count")
+        if self.jacobian not in ("rows", "columns") or type(self.differentiation_batch) is not int or self.differentiation_batch < 1:
+            raise ValueError("Select exact Jacobian rows or columns and a positive differentiation batch")
+        if self.repetition is not None and (type(self.repetition) is not int or self.repetition < 0):
+            raise ValueError("Repetition identifiers must be nonnegative integers")
+        if type(self.warmup) is not bool or (self.warmup and self.repetition is None):
+            raise ValueError("A warm-up requires an explicitly identified timing repetition")
+        if not isinstance(self.noise, ImageNoise):
+            raise ValueError("Native cases require an observation corruption configuration")
+        if not isinstance(self.initialization_seeds, dict) or set(self.initialization_seeds) - {"identity", "expression", "pose", "camera"}:
+            raise ValueError("Specify independent initialization seeds by native parameter block")
+        for seed in (self.seed, self.noise_seed, *self.initialization_seeds.values()):
+            if type(seed) is not int or not 0 <= seed < 2**64:
+                raise ValueError("Native seeds must fit uint64")
+        if not isinstance(self.fit_options, dict) or set(self.fit_options) - {
+                "identity_weight", "expression_weight", "pose_weight", "camera_weight",
+                "identity_region_weights", "expression_region_weights", "expression_limit", "pose_initializer",
+                "train_identity", "train_expression", "fixed_identity", "fixed_expression"}:
+            raise ValueError("Native case fit_options use explicit coefficient, prior, bound or initialization settings")
+        if self.variables != "joint" and set(self.fit_options) & {"train_identity", "train_expression", "fixed_identity", "fixed_expression"}:
+            raise ValueError("Known-nuisance and held-out definitions fix their fitting coordinate sets")
+        if len(set(self.joints)) != len(self.joints):
+            raise ValueError("Native joints may be selected only once")
+        object.__setattr__(self, "at", tuple(self.at))
+        object.__setattr__(self, "joints", tuple(self.joints))
+
+    @classmethod
+    def from_dict(cls, options):
+        if not isinstance(options, dict):
+            raise ValueError("Each native fitting case must be an object")
+        options = dict(options)
+        try:
+            if "noise" in options:
+                options["noise"] = ImageNoise(**options["noise"])
+            return cls(**options)
+        except TypeError as error:
+            raise ValueError(f"Invalid native fitting case: {error}") from error
+
+
+_NATIVE_DENSE = ("facepoints620", "oracle620", "oracle2048")
+_ANATOMY_BLOCKER = "The accessible GNM release defines geometry and groups but no optimizer-ready collision pairs, surface orientation, permitted contacts, margins or residuals."
+
+
+def native_cases(args):
+    from .scalability_cases import native_scalability_cases
+    from .storage import read_json
+
+    seeds = args.seeds
+    if not seeds or len(set(seeds)) != len(seeds):
+        raise ValueError("Native studies require nonempty, distinct seeds")
+    if args.native_study == "configured":
+        if args.native_cases is None:
+            raise ValueError("A configured native study requires --native-cases")
+        record = read_json(args.native_cases)
+        if set(record) != {"cases"} or not isinstance(record["cases"], list) or not record["cases"]:
+            raise ValueError("The native case file requires a nonempty cases list")
+        return tuple(NativeCase.from_dict(row) for row in record["cases"])
+    if args.native_cases is not None:
+        raise ValueError("--native-cases applies only to a configured study")
+    study = args.native_study
+    out = []
+
+    def add(label, rep, seed, **options):
+        settings = {"jacobian": args.native_jacobian, "differentiation_batch": args.native_differentiation_batch}
+        out.append(NativeCase(label, rep, seed, **(settings | options)))
+
+    if study in ("smoke", "defects", "scalability", "jacobian-pilot") and tuple(seeds) != (42,):
+        raise ValueError(f"The {study} pilot requires --seeds 42")
+    if study == "scalability":
+        return native_scalability_cases(seeds, pilot=True, jacobian=args.native_jacobian,
+                                        differentiation_batch=args.native_differentiation_batch)
+    if study == "jacobian-pilot" and (args.native_repetitions is None or args.native_repetitions < 1):
+        raise ValueError("Select a positive measured repetition count with --native-repetitions")
+    for seed in seeds:
+        if study in ("smoke", "mandatory"):
+            for rep in _NATIVE_DENSE:
+                add("A", rep, seed, variables="identity")
+                add("B", rep, seed)
+        if study in ("defects", "mandatory"):
+            add("D", "dfl68", seed)
+            add("C", "oracle2048", seed, camera="estimated-perspective")
+            for rep in _NATIVE_DENSE:
+                add("E:visible", rep, seed, visibility="fixed_surface", perturbation=1e-4)
+        if study == "defects":
+            add("G:single-view", "oracle2048", seed, views=1, scope="identity-local")
+            add("initialization:nonzero", "facepoints620", seed, initialization_seeds={"identity": 53,
+                "expression": 54, "pose": 55}, perturbation=1e-4)
+        if study == "mandatory":
+            for rep in _NATIVE_DENSE:
+                add("C:known", rep, seed)
+                add("C:known-weak", rep, seed, camera="known-weak-perspective")
+                add("C:weak", rep, seed, camera="estimated-weak-perspective")
+                if rep != "oracle2048":
+                    add("C:perspective", rep, seed, camera="estimated-perspective")
+                add("D:known-nuisance", rep, seed, variables="identity")
+                add("D:estimated-nuisance", rep, seed)
+                add("E:complete", rep, seed, evaluate_visibility=True)
+                add("F:unconstrained", rep, seed)
+                add("H", rep, seed, variables="held-out")
+            add("D:known-nuisance", "dfl68", seed, variables="identity")
+        if study == "jacobian-pilot":
+            for rep in ("facepoints620", "oracle2048"):
+                for strategy in ("rows", "columns"):
+                    for batch in (8, 32):
+                        for repeat in range(args.native_repetitions + 1):
+                            add("jacobian", rep, seed, scope="none", at=(), jacobian=strategy,
+                                differentiation_batch=batch, repetition=repeat, warmup=repeat == 0)
+        if study == "extended":
+            for level in (0, .25, .5, 1, 2, 4):
+                add(f"gaussian:{level}", "facepoints620", seed, noise=ImageNoise(gaussian_px=level))
+            add("missing-and-outliers", "oracle2048", seed, noise=ImageNoise(missing=100, outliers=16, occlude=("tongue",)))
+            add("region-bias-and-weight", "oracle2048", seed,
+                region_offsets_px={"chin": [1., -0.5]}, region_weights={"forehead": 0.5})
+            for viewpoint, views in (("frontal", 1), ("wide", 2), ("asymmetric", 3), ("profile", 5), ("repeated", 8)):
+                add(f"viewpoint:{viewpoint}", "oracle2048", seed, viewpoint=viewpoint, views=views,
+                    scope="identity-local", expression_protocol="repeated" if viewpoint == "repeated" else "native")
+            add("initialization:zero", "facepoints620", seed, perturbation=1e-4, camera="estimated-perspective")
+            add("initialization:nonzero", "facepoints620", seed, perturbation=1e-4,
+                initialization_seeds={"identity": 313, "expression": 314, "pose": 315, "camera": 316},
+                camera="estimated-perspective")
+            for strategy in ("rows", "columns"):
+                for batch in (8, 16, 32, 64, 128):
+                    add("jacobian-batches", "oracle2048", seed, scope="none", at=(),
+                        jacobian=strategy, differentiation_batch=batch, repetition=1)
+    if study == "mandatory":
+        if len(seeds) < 2:
+            raise ValueError("The mandatory scientific study requires multiple seeds")
+        out.extend(native_scalability_cases(seeds, pilot=False, jacobian=args.native_jacobian,
+                                            differentiation_batch=args.native_differentiation_batch))
+        add("F:constrained", "oracle2048", seeds[0], blocked_reason=_ANATOMY_BLOCKER)
+    if not out:
+        raise ValueError("Select an explicit native study")
+    return tuple(out)

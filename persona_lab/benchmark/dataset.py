@@ -1,7 +1,7 @@
 """Versioned synthetic datasets and the optimizer's fitting-only accessor."""
 
 from copy import deepcopy
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import json
 from pathlib import Path
 
@@ -461,3 +461,81 @@ def write_dataset(destination, *, config, model, subjects, mapping, runtime, gen
         result = _read_dataset(stage, manifest)
         write_json(stage / "manifest.json", manifest)
     return result
+
+
+@dataclass(frozen=True, slots=True)
+class NativeProblem:
+    case: "NativeCase"
+    truth: object
+    definition: object
+    observations: tuple
+    clean: tuple
+    config: "FitConfig"
+    initialization: "FitInitialization"
+    inputs: dict
+    fit_identity: dict | None
+
+
+def native_input_arrays(truth, clean, prepared):
+    return {
+        "truth_identity": truth.identity.cpu().numpy(), "truth_expression": truth.expressions.cpu().numpy(),
+        "truth_rotations": truth.rotations.cpu().numpy(), "truth_translation": truth.translations.cpu().numpy(),
+        "clean_pixels": np.stack([obs.landmarks.cpu().numpy() for obs in clean]),
+        "observed_pixels": prepared.pixels.cpu().numpy(), "eligible": prepared.eligible.cpu().numpy(),
+        "weights": prepared.weights.cpu().numpy(),
+        "observation_validity": np.stack([obs.validity.cpu().numpy() for obs in prepared.observations]),
+        "image_edges": prepared.short_edges.cpu().numpy(),
+        "visibility": np.stack([obs.landmarks.new_full((len(obs.landmarks),), -1.).cpu().numpy()
+            if getattr(obs, "visibility", None) is None else obs.visibility.cpu().numpy()
+            for obs in prepared.observations]),
+    }
+
+
+def native_problem(model, case, definition, config, provenance, *, frozen=None, training=None):
+    from ..fitting.initialization import initialize
+    from ..fitting.observations import prepare_observations
+    from ..fitting.results import ARRAY_FIELDS
+    from .generate import corrupt_native_observations, native_initialization, native_observations, native_subject
+
+    seed = case.seed if case.variables != "held-out" else case.seed ^ 0x97F1BAC6BCC9A24B
+    truth = native_subject(model, seed, case.views, parent_count=case.parent_views, viewpoint=case.viewpoint,
+        camera_model="weak-perspective" if case.camera.endswith("weak-perspective") else "perspective",
+        shared_focal=case.camera.endswith("shared-focal"), joints=case.joints, expression_protocol=case.expression_protocol)
+    if case.variables == "held-out":
+        if training is None:
+            raise ValueError("Held-out plan requires a specific training computation")
+        truth = replace(truth, identity=training.truth.identity)
+    known = config.camera_mode == "known"
+    prefix = "held-out" if case.variables == "held-out" else "native"
+    clean = native_observations(model, definition, case.seed, truth, known_cameras=known,
+                                visibility=case.visibility, id_prefix=prefix)
+    observed = corrupt_native_observations(model, clean, case.noise, seed=case.noise_seed,
+        subject=case.seed, bias_by_region=case.region_offsets_px, weights_by_region=case.region_weights)
+    observed, initial = native_initialization(model, case, observed, truth, frozen)
+    prepared = prepare_observations(observed, model.reference, config, model=model, correspondences=definition)
+    arrays = native_input_arrays(truth, clean, prepared)
+    inputs = {
+        "model": model.metadata, "ordered_ids": list(prepared.ids),
+        "input_arrays_sha256": digest_arrays(arrays),
+        "correspondences_sha256": (digest_json({"official_landmarks": model.metadata["landmarks_sha256"],
+                                                "dfl": [asdict(entry) for entry in observed[0].correspondences.entries]}) if definition is None
+                                   else digest_json(definition.to_record())),
+        "truth_cameras": [camera_to_record(camera) for camera in truth.cameras],
+        "camera_initialization": [None if obs.camera_initialization is None else camera_to_record(obs.camera_initialization)
+                                  for obs in observed],
+        "camera_mode": config.camera_mode,
+    }
+    fit_identity_record = None
+    if case.variables != "held-out" or frozen is not None:
+        geometry = None if prepared.surface is None else prepared.surface.sparse_geometry(model)
+        state, _ = initialize(model, prepared, config, initial, geometry=geometry)
+        initial_arrays = {name: getattr(state, name).detach().cpu().numpy() for name in ARRAY_FIELDS}
+        identity = {
+            "source": provenance, "configuration": config.to_dict(), "inputs": inputs,
+            "initial_parameters_sha256": digest_arrays(initial_arrays),
+            "initial_cameras": [camera_to_record(camera) for camera in state.cameras],
+            "training_fit_id": None if training is None else digest_json(training.fit_identity),
+            "timing_repetition": case.repetition, "warmup": case.warmup,
+        }
+        fit_identity_record = identity
+    return NativeProblem(case, truth, definition, observed, clean, config, initial, inputs, fit_identity_record)

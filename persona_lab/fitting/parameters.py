@@ -131,7 +131,9 @@ def _select(names, regions, train, fixed):
     def expand(items):
         selected = set()
         for name in items:
-            if name in names:
+            if name == "all":
+                selected.update(range(len(names)))
+            elif name in names:
                 selected.add(names.index(name))
             elif name in regions:
                 selected.update(int(index) for index in regions[name])
@@ -152,12 +154,26 @@ def resolve_selection(model, config: FitConfig) -> ParameterSelection:
     head = model.head
     identity_names, expression_names = list(head.identity_names), list(head.expression_names)
     identity = resolve_identity_coefficients(head, config.train_identity, config.fixed_identity)
-    expression = _select(expression_names, gnm_utils.expression_regions_indices(head),
+    expression_regions = gnm_utils.expression_regions_indices(head)
+    expression = _select(expression_names, expression_regions,
                          config.train_expression, config.fixed_expression)
     if (len(expression) == head.expression_dim and config.expression_weight == 0
             and not config.lm.fp64_square_root):
         raise ValueError("Training the complete expression basis requires positive regularization or explicit FP64 square-root LM")
-    joints = ("head",) if config.train_head else ()
+    for kind, regions in (("identity", gnm_utils.identity_regions_indices(head)),
+                          ("expression", expression_regions)):
+        unknown_regions = set(dict(getattr(config, f"{kind}_region_weights"))) - set(regions)
+        if unknown_regions:
+            raise ValueError(f"Unknown native {kind} regularization regions: {sorted(unknown_regions)}")
+    requested_joints = config.train_joints
+    if requested_joints is None:
+        requested_joints = ("head",) if config.train_head else ()
+    unknown = set(requested_joints) - set(head.joint_names)
+    if unknown:
+        raise ValueError(f"Unknown native joints: {', '.join(sorted(unknown))}")
+    joints = tuple(name for name in head.joint_names if name in requested_joints)
+    if config.lm.arithmetic_dtype == "float32" and config.lm.uses_square_root and joints != ("head",):
+        raise ValueError("The existing FP32 square-root protocol requires the head joint only")
     return ParameterSelection(
         identity, expression, joints, config.train_root,
         tuple(name for name in identity_names if name not in identity),
@@ -234,11 +250,11 @@ class FittingParameters:
             [list(head.expression_names).index(name) for name in selection.expression],
             dtype=torch.long, device=reference.device,
         )
-        self.head_index = tuple(head.joint_names).index("head")
-        self.head_indices = torch.tensor([self.head_index], dtype=torch.long, device=reference.device)
+        self.joint_indices = torch.tensor([tuple(head.joint_names).index(name) for name in selection.joints],
+                                          dtype=torch.long, device=reference.device)
         self.identity = self._parameter(initial.identity.index_select(0, self.identity_indices))
         self.expression = self._parameter(initial.expression.index_select(1, self.expression_indices))
-        self.pose = nn.Parameter(initial.rotations[:, self.head_index].clone()) if selection.joints else None
+        self.pose = self._parameter(initial.rotations.index_select(1, self.joint_indices).flatten(1))
         self.root = nn.Parameter(initial.translation.clone()) if selection.root_translation else None
         precise = config.lm.fp32_forward == "compensated"
         self.camera_delta = (
@@ -253,6 +269,17 @@ class FittingParameters:
             if config.focal_mode == "per-observation" and not precise else None
         )
         self.camera_native = nn.Parameter(torch.stack([c.translation for c in initial.cameras])) if precise else None
+        self.region_weights = {}
+        for kind, getter in (("identity", gnm_utils.identity_regions_indices),
+                             ("expression", gnm_utils.expression_regions_indices)):
+            overrides = dict(getattr(config, f"{kind}_region_weights"))
+            if overrides:
+                names = tuple(getattr(head, f"{kind}_names"))
+                weights = dict.fromkeys(names, getattr(config, f"{kind}_weight"))
+                for region, indices in getter(head).items():
+                    if region in overrides:
+                        weights.update((names[i], overrides[region]) for i in indices)
+                self.region_weights[kind] = reference.new_tensor([weights[name] for name in getattr(selection, kind)])
         self.local_focal = nn.Parameter(torch.stack([c.focal_length[:1] for c in initial.cameras])) if precise else None
         self._head = head
         if geometry is not None:
@@ -361,7 +388,7 @@ class FittingParameters:
             expression = expression.index_copy(1, self.expression_indices, values.expression)
         rotations = self.initial.rotations[start:stop]
         if values.pose is not None:
-            rotations = rotations.index_copy(1, self.head_indices, values.pose[:, None, :])
+            rotations = rotations.index_copy(1, self.joint_indices, values.pose.unflatten(-1, (-1, 3)))
         translation = self.initial.translation[start:stop] if values.root is None else values.root
         return identity, expression, rotations, translation
 
@@ -402,16 +429,68 @@ class FittingParameters:
 
     def penalty_delta(self, name, value, start=0, stop=None):
         if name == "pose":
-            return value - self.initial.rotations[start:stop, self.head_index]
+            return value - self.initial.rotations[start:stop].index_select(1, self.joint_indices).flatten(1)
         if name == "root":
             return value - self.initial.translation[start:stop]
         return value
+
+    def encode(self, state):
+        """Express a physical state in this fit's original initialization chart."""
+        initial, config = self.initial, self.config
+        target = self.values()
+        changes = {}
+        if target.identity is not None:
+            changes["identity"] = state.identity.index_select(0, self.identity_indices)
+        if target.expression is not None:
+            changes["expression"] = state.expression.index_select(1, self.expression_indices)
+        if target.pose is not None:
+            changes["pose"] = state.rotations.index_select(1, self.joint_indices).flatten(1)
+        if target.root is not None:
+            changes["root"] = state.translation
+        offsets, focals = [], []
+        for i, (first, last) in enumerate(zip(initial.cameras, state.cameras, strict=True)):
+            if (type(first) is not type(last) or first.image_size != last.image_size
+                    or not torch.equal(first.rotation, last.rotation)):
+                raise ValueError(f"{self.observation_ids[i]} is outside the fixed camera chart")
+            if target.camera_delta is None:
+                continue
+            if isinstance(first, PerspectiveCamera):
+                xy = (last.translation[:2] - first.translation[:2]) / first.translation[2]
+                depth = (last.translation[2] / first.translation[2]).log()
+                ratio = last.focal_length / first.focal_length
+                tolerance = 16 * torch.finfo(ratio.dtype).eps
+                if (not torch.equal(first.principal_point, last.principal_point)
+                        or not torch.allclose(ratio, ratio[:1].expand_as(ratio), rtol=tolerance, atol=0)
+                        or (config.focal_mode == "fixed" and not torch.equal(first.focal_length, last.focal_length))):
+                    raise ValueError(f"{self.observation_ids[i]} intrinsics are outside the fitting chart")
+                focals.append(ratio[:1].log())
+            else:
+                xy = (last.translation - first.translation) / self.short_edges[i]
+                depth = (last.scale / first.scale).log()
+            offsets.append(torch.cat((xy, depth[None])))
+        if offsets:
+            changes["camera_delta"] = torch.stack(offsets)
+        if config.focal_mode == "shared":
+            ratios = torch.stack(focals)
+            tolerance = float(16 * torch.finfo(ratios.dtype).eps)
+            if not torch.allclose(ratios, ratios[:1].expand_as(ratios), rtol=0, atol=tolerance):
+                raise ValueError("Camera state has no shared log focal coordinate in this chart")
+            changes["shared_log_focal"] = ratios[0]
+        elif config.focal_mode == "per-observation":
+            changes["local_log_focal"] = torch.stack(focals)
+        if any(not bool(value.isfinite().all()) for value in changes.values()):
+            raise ValueError("Physical state has nonfinite fitting coordinates")
+        return replace(target, **changes)
 
     def penalties(self, values=None):
         values = self.values() if values is None else values
         zero = self.initial.identity.new_zeros(())
         terms = {}
         for group in ("identity", "expression", "pose", "camera"):
+            if group in self.region_weights:
+                value = getattr(values, group)
+                terms[group] = zero if value is None else (value.square() * self.region_weights[group]).mean()
+                continue
             strength = getattr(self.config, f"{group}_weight")
             if strength == 0:
                 terms[group] = zero

@@ -1,4 +1,4 @@
-"""Controlled landmark corruptions in DeepFaceLab's fixed ordering."""
+"""Controlled landmark corruptions with independently keyed random streams."""
 
 import numpy as np
 
@@ -8,14 +8,24 @@ from .configuration import Noise, rng
 
 def perturb(clean, eligible, mapping, noise: Noise, *, seed, subject, observation):
     """Occlude, sample missing slots, add Gaussian noise, then displace outliers."""
-    count = DFL_LANDMARK_COUNT
+    if clean.shape != (DFL_LANDMARK_COUNT, 2):
+        raise ValueError("DeepFaceLab corruption requires the 68-slot ordering")
+    regions = [entry.region.value for entry in mapping.entries]
+    return perturb_regions(clean, eligible, regions, noise, seed=seed, subject=subject, observation=observation)
+
+
+def perturb_regions(clean, eligible, regions, noise, *, seed, subject, observation, bias_by_region=None):
+    """Apply the same corruption streams to an explicit observation schema."""
+    count = len(regions)
     if (
         clean.shape != (count, 2) or clean.dtype not in (np.float32, np.float64)
         or not np.isfinite(clean).all()
         or eligible.shape != (count,) or eligible.dtype != np.bool_
     ):
-        raise ValueError("Perturbations require finite (68, 2) pixels and a boolean (68,) mask")
-    regions = [entry.region.value for entry in mapping.entries]
+        raise ValueError("Perturbations require finite (points, 2) pixels and a matching boolean mask")
+    unknown = set(bias_by_region or {}) - set(regions)
+    if unknown:
+        raise ValueError(f"Unknown corruption regions: {sorted(unknown)}")
     occluded = eligible & np.isin(regions, noise.occlude)
     candidates = np.flatnonzero(eligible & ~occluded)
     if noise.missing + noise.outliers > len(candidates):
@@ -32,6 +42,11 @@ def perturb(clean, eligible, mapping, noise: Noise, *, seed, subject, observatio
             0, noise.gaussian_px, size=clean.shape,
         )
         observed[validity] += offsets[validity]
+    for region, offset in (bias_by_region or {}).items():
+        offset = np.asarray(offset, dtype=clean.dtype)
+        if offset.shape != (2,) or not np.isfinite(offset).all():
+            raise ValueError("Structured pixel biases require a finite XY offset per named region")
+        observed[validity & (np.asarray(regions) == region)] += offset
     outliers = np.zeros(count, dtype=bool)
     if noise.outliers:
         indices = rng(seed, "outlier_indices", subject, observation).choice(

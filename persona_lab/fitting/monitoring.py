@@ -1,6 +1,6 @@
 """Objective, step and timing diagnostics shared by the fitting solvers."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from collections import defaultdict
 from dataclasses import asdict, dataclass
 import math
@@ -180,11 +180,18 @@ class OperationTimings:
         }
 
 
+def measure_operation(operations, name):
+    """Time an explicitly selected operation, independently of its evaluator."""
+    return nullcontext() if operations is None else operations.measure(name)
+
+
 class FitMeasurements:
-    def __init__(self, device, *, trace_stages=False, profile_operations=False):
+    def __init__(self, device, *, trace_stages=False, profile_operations=False, trial_progress=None):
         self.device = device
         self.initial_objective = None
         self.last_objective = None
+        self.accepted_stats = None
+        self.trial_progress = trial_progress
         self.objective_evaluations = 0
         self.jacobian_evaluations = 0
         self.seconds = dict.fromkeys(("objective", "jacobian", "linear_solve"), 0.0)
@@ -197,6 +204,11 @@ class FitMeasurements:
         self.normal_system = None
         self.square_root_stages = []
         self.stage_trace_seconds = 0.0
+
+    def add_trial(self, item):
+        self.trials.append(item)
+        if self.trial_progress is not None:
+            self.trial_progress(item)
 
     def trace_accepted_state(self, parameters, count, values):
         if self.accepted_states is None:
@@ -240,7 +252,7 @@ class FitMeasurements:
     def evaluate(self, model, data, parameters, active=(), **options):
         self.objective_evaluations += 1
         with self.time("objective"):
-            return evaluate_objective(model, data, parameters, active, **options)
+            return evaluate_objective(model, data, parameters, active, operations=self.operations, **options)
 
     def diagnostics(self):
         return OptimizationDiagnostics(

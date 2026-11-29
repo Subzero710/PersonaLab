@@ -42,3 +42,17 @@ def case_matrix(seeds=SEEDS, counts=COUNTS, devices=DEVICES, batch_size=PRIMARY_
             case["reuse_case"] = _case("primary", BATCHING_SEED, BATCHING_COUNT, device, size, dtype)["case"]
         batching.append(case)
     return primary + batching
+
+
+
+NATIVE_COUNTS = (1, 5, 10, 25, 50, 100)
+
+
+def native_scalability_cases(seeds, *, pilot, jacobian, differentiation_batch):
+    from .configuration import NativeCase
+
+    counts = NATIVE_COUNTS[:4] if pilot else NATIVE_COUNTS
+    representations = ("oracle2048",) if pilot else ("facepoints620", "oracle2048")
+    return tuple(NativeCase("G", representation, seed, views=count, parent_views=NATIVE_COUNTS[-1],
+                            scope="identity-local", jacobian=jacobian, differentiation_batch=differentiation_batch)
+                 for seed in seeds for representation in representations for count in counts)

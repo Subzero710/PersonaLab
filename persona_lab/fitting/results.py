@@ -22,6 +22,7 @@ from .parameters import ParameterSelection, TensorState, copy_camera, resolve_se
 
 
 SCHEMA_VERSION = 5
+RETAINED_STATE_SCHEMA_VERSION = 6
 FOCAL_SCHEMA_VERSION = 4
 FAILED_STATUSES = ("failed", "numerical_failure", "no_acceptable_step")
 STATUSES = ("budget_exhausted", "converged", "stopped", *FAILED_STATUSES)
@@ -176,6 +177,10 @@ def _camera_records(state, ids):
 def _metadata(result):
     dense = "dense_observations" in result.runtime
     version = SCHEMA_VERSION if dense else (3 if result.config.focal_mode == "fixed" else FOCAL_SCHEMA_VERSION)
+    if result.status in FAILED_STATUSES and result.final is not None:
+        if not result.config.retain_failed_state:
+            raise ValueError("A failed fit may retain an accepted state only by explicit configuration")
+        version = RETAINED_STATE_SCHEMA_VERSION
     slots, mapped = _reprojection_dimensions(result.runtime, version)
     if dense:
         # Validate counts before publishing, not only on loading a result.
@@ -242,7 +247,7 @@ def _reprojection_dimensions(runtime, version):
     """Versions 1–4 are legacy DFL results; version 5 declares dense provenance."""
     if not isinstance(runtime, dict):
         raise ValueError("Fitting runtime metadata must be an object")
-    if version < SCHEMA_VERSION:
+    if version < SCHEMA_VERSION or (version == RETAINED_STATE_SCHEMA_VERSION and "dense_observations" not in runtime):
         if "dense_observations" in runtime:
             raise ValueError("Dense fitting results require schema 5; rerun the dense fit")
         return DFL_LANDMARK_COUNT, DFL_LANDMARK_COUNT
@@ -389,7 +394,8 @@ def _load_result(path, model):
     # Also rejects finite-looking literals that overflow the JSON decoder's float.
     json_bytes(manifest)
     version = manifest.get("schema_version")
-    if type(version) is not int or version not in (1, 2, 3, FOCAL_SCHEMA_VERSION, SCHEMA_VERSION):
+    if type(version) is not int or version not in (1, 2, 3, FOCAL_SCHEMA_VERSION,
+                                                       SCHEMA_VERSION, RETAINED_STATE_SCHEMA_VERSION):
         raise ValueError("Unsupported fitting result schema")
     keys = {
         "schema_version", "model", "dtype", "device", "config", "selection", "gauge", "observation_ids",
@@ -437,12 +443,15 @@ def _load_result(path, model):
     if status not in STATUSES or not isinstance(reason, str) or not reason.strip():
         raise ValueError("Fitting result requires a valid termination status and reason")
     failed = status in FAILED_STATUSES
-    if failed != (manifest["final_cameras"] is None) or failed != (manifest["final_reprojection"] is None):
-        raise ValueError("Only a completed fitting run may contain final parameters and statistics")
-    if not failed and manifest["initial_reprojection"] is None:
-        raise ValueError("Completed fitting requires initial statistics")
+    has_final = manifest["final_cameras"] is not None
+    if version == RETAINED_STATE_SCHEMA_VERSION and not (failed and has_final and config.retain_failed_state):
+        raise ValueError("Schema 6 requires an explicitly retained state from a failed fit")
+    if (has_final != (manifest["final_reprojection"] is not None)
+            or (version < RETAINED_STATE_SCHEMA_VERSION and has_final == failed)
+            or (has_final and manifest["initial_reprojection"] is None)):
+        raise ValueError("Fitting result has inconsistent final parameters or reprojection statistics")
     specs = _specs(model.metadata, len(ids), dtype)
-    prefixes = ("initial",) if failed else ("initial", "final")
+    prefixes = ("initial", "final") if has_final else ("initial",)
     arrays = read_arrays(path / "parameters.npz", {
         f"{prefix}_{name}": spec for prefix in prefixes for name, spec in specs.items()
     })
@@ -452,7 +461,7 @@ def _load_result(path, model):
         if config.focal_mode != "fixed":
             _validate_focal_cameras(cameras, config, torch_dtype, initial=prefix == "initial")
         states[prefix] = FitState(*(arrays[f"{prefix}_{name}"] for name in ARRAY_FIELDS), cameras)
-    if not failed:
+    if has_final:
         initial, final = states["initial"], states["final"]
         for start, stop in zip(initial.cameras, final.cameras, strict=True):
             if type(start) is not type(stop) or start.image_size != stop.image_size:
@@ -489,7 +498,7 @@ def _load_result(path, model):
         entry = _fields(Iteration, item).copy()
         entry["losses"] = LossValues(**_fields(LossValues, entry["losses"]))
         entry["reprojection"] = PixelStatistics(**_fields(PixelStatistics, entry["reprojection"]))
-        if version == SCHEMA_VERSION:
+        if "dense_observations" in manifest["runtime"]:
             _validate_pixel_statistics(entry["reprojection"], len(ids) * slots, len(ids) * mapped)
         history.append(Iteration(**entry))
     stages = tuple(

@@ -1,5 +1,6 @@
 """Staged fitting of one native GNM identity across multiple observations."""
 
+from contextlib import nullcontext
 from copy import deepcopy
 import math
 import platform
@@ -82,7 +83,7 @@ def _fit_adam_stage(model, data, parameters, stage, names, values, run, record):
         optimizer.step()
         _validate_step(active, optimizer)
         with torch.no_grad():
-            if parameters.expression is not None and "expression" in names:
+            if parameters.expression is not None and "expression" in names and config.expression_limit is not None:
                 parameters.expression.clamp_(-config.expression_limit, config.expression_limit)
             norm = finite_norm(*(
                 parameter.double() - previous.double()
@@ -113,11 +114,11 @@ def _stage_boundary(model, data, parameters):
 
 
 def fit_identity(model, observations, config=None, *, initial=None, progress=None,
-                 trace_stages=False, profile=None, correspondences=None) -> FitResult:
+                 trace_stages=False, profile=None, correspondences=None, trial_progress=None) -> FitResult:
     """Fit a single subject using only observations, a verified model and explicit inputs.
 
     Configuration and initialization errors raise ValueError. Numerical failures
-    during optimization return a failed result with no final parameters.
+    during optimization return a failed result. An explicit configuration can retain the last accepted state.
     Opt-in LM stage diagnostics are kept in memory for benchmark reporting.
     An optional benchmark profile is notified at the initialization and optimization boundaries.
     """
@@ -128,6 +129,15 @@ def fit_identity(model, observations, config=None, *, initial=None, progress=Non
     if torch.is_inference_mode_enabled():
         raise ValueError("Identity fitting requires PyTorch autograd outside inference mode")
     validate_model(model)
+    autocast = (torch.autocast(model.reference.device.type, enabled=False)
+                if config.lm.fp64_square_root else nullcontext())
+    with autocast:
+        return _fit_identity(model, observations, config, initial, progress, trace_stages, profile,
+                             correspondences, trial_progress)
+
+
+def _fit_identity(model, observations, config, initial, progress, trace_stages, profile,
+                  correspondences, trial_progress):
     use_adam = config.solver == "adam"
     if config.lm.arithmetic_dtype == "float32" and (use_adam or model.reference.dtype != torch.float32):
         raise ValueError("FP32 LM arithmetic requires an FP32 model and Levenberg-Marquardt")
@@ -160,7 +170,8 @@ def fit_identity(model, observations, config=None, *, initial=None, progress=Non
         profile.start("optimization")
 
     history, stages = [], []
-    run = FitMeasurements(device, trace_stages=trace_stages, profile_operations=profile is not None)
+    run = FitMeasurements(device, trace_stages=trace_stages, profile_operations=profile is not None,
+                          trial_progress=trial_progress)
     stage_diagnostics = []
     initial_stats, final, final_stats = None, None, None
     status, reason = "budget_exhausted", "Iteration budget reached"
@@ -197,7 +208,7 @@ def fit_identity(model, observations, config=None, *, initial=None, progress=Non
     try:
         values, initial_stats = run.evaluate(model, data, parameters, least_squares=not use_adam)
         run.initial_objective = run.last_objective = values
-        current_stats = initial_stats
+        current_stats = run.accepted_stats = initial_stats
         for stage in config.stages:
             stage_name = stage.name
             for name, group in groups.items():
@@ -237,7 +248,7 @@ def fit_identity(model, observations, config=None, *, initial=None, progress=Non
             if status in FAILED_STATUSES:
                 break
 
-        if status not in FAILED_STATUSES:
+        if status not in FAILED_STATUSES or config.retain_failed_state:
             with torch.no_grad():
                 final = FitState.from_tensors(parameters.state(0, len(data)))
             final_stats = current_stats
@@ -246,6 +257,10 @@ def fit_identity(model, observations, config=None, *, initial=None, progress=Non
             failure = backend_failure(error)
         status = "failed" if use_adam else "numerical_failure"
         reason = f"{stage_name}: {error}"
+        if config.retain_failed_state and run.accepted_stats is not None and not use_adam:
+            with torch.no_grad():
+                final = FitState.from_tensors(parameters.state(0, len(data)))
+            final_stats = run.accepted_stats
         if running_stage is not None:
             stage, names, before, start_loss = running_stage
             finish_trace(stage)

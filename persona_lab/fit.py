@@ -8,24 +8,29 @@ import sys
 from time import perf_counter
 
 import numpy as np
+import torch
 
 from .benchmark.configuration import torch_options
-from .benchmark.dataset import load_dataset
+from .benchmark.dataset import camera_from_record, load_dataset
 from .benchmark.model import load_benchmark_model
 from .benchmark.predictions import write_predictions
-from .benchmark.storage import digest_json, publish_directory, read_json, write_json
+from .benchmark.storage import digest_json, publish_directory, read_json, require_keys, write_json, write_json_atomic
 from .dense_dataset import load_dense_dataset
 from .dense_fit_diagnostics import write_dense_fit_overlays, write_dense_projections
 from .dfl import DFLFaceSample, iter_dataset
-from .fitting import FitConfig, FitInitialization, fit_identity
+from .fitting import FitConfig, FitInitialization, fit_identity, save_result
 from .fitting.configuration import FOCAL_MODES, SOLVERS
 from .fitting.diagnostics import write_neutral_mesh, write_overlays
-from .fitting.initialization import initialize
+from .fitting.initialization import initialize, seeded_native_initialization
 from .fitting.observations import prepare_observations
+from .fitting.observability import native_observability
+from .fitting.monitoring import OperationTimings
 from .fitting.results import FAILED_STATUSES, _write_result
 from .mediapipe_face import ASSET, PROVIDER, PROVIDER_VERSION, SCHEMAS
 from .observations import LandmarkObservation
-from .facepoints_fit import SCHEMA as FACEPOINTS_SCHEMA, load_inputs as load_facepoints_inputs, ordered_samples
+from .facepoints_fit import (
+    SCHEMA as FACEPOINTS_SCHEMA, apply_measurement_weights, load_inputs as load_facepoints_inputs, ordered_samples,
+)
 from .facepoints_inference import digest as file_sha256
 from .surface_correspondences import load_correspondences
 
@@ -45,6 +50,14 @@ def _parser():
     inputs.add_argument("--dense-input", type=Path, help="versioned dense observation directory")
     parser.add_argument("--observation-schema", choices=(*SCHEMAS, FACEPOINTS_SCHEMA.identifier))
     parser.add_argument("--facepoints-release", type=Path, help="explicit pinned non-commercial Facepoints release")
+    parser.add_argument("--facepoints-native", action="store_true", help="native fitting of authenticated Facepoints")
+    parser.add_argument("--initialization-repetition", action="append", type=int, default=[], metavar="SEED",
+                        help="independent, explicitly selected native Facepoints initializations")
+    parser.add_argument("--facepoints-weights", type=Path, help="explicit native fitting masks and weights by observation ID")
+    parser.add_argument("--known-cameras", type=Path, help="explicit native Facepoints cameras by observation ID")
+    parser.add_argument("--native-observability", choices=("identity-local", "joint"))
+    parser.add_argument("--hypothetical-native-observability", action="store_true")
+    parser.add_argument("--joint-diagnostic-parameter-limit", type=_positive_int, default=2000)
     parser.add_argument("--correspondences", type=Path, help="reviewed dense surface definition")
     parser.add_argument("--dense-images", type=Path, help="explicit original extraction input for dense overlays")
     parser.add_argument("--diagnose-only", action="store_true", help="project the initialized dense fit without optimizing")
@@ -77,6 +90,8 @@ def _parser():
     parser.add_argument("--camera-weight", type=float)
     parser.add_argument("--train-identity", nargs="*", metavar="NAME")
     parser.add_argument("--train-expression", nargs="*", metavar="NAME")
+    parser.add_argument("--train-joints", nargs="*", metavar="JOINT")
+    parser.add_argument("--unbounded-expression", action="store_true")
     parser.add_argument("--seed", type=int)
     parser.add_argument("--log-every", type=_positive_int)
     parser.add_argument("--output", type=Path, required=True)
@@ -92,7 +107,7 @@ def _config(args):
         values["camera_mode"] = "estimated"
     for name in (
         "camera_mode", "batch_size", "identity_weight", "expression_weight", "pose_weight",
-        "camera_weight", "train_identity", "train_expression", "seed", "log_every", "solver",
+        "camera_weight", "train_identity", "train_expression", "train_joints", "seed", "log_every", "solver",
         "focal_mode", "initial_focal_factor",
     ):
         if (value := getattr(args, name)) is not None:
@@ -112,6 +127,12 @@ def _config(args):
             values["lm"]["jacobian_rows"] = args.jacobian_rows
         if args.jacobian_columns is not None:
             values["lm"]["jacobian_columns"] = args.jacobian_columns
+    if args.unbounded_expression:
+        values["expression_limit"] = None
+    if args.facepoints_native:
+        values.setdefault("train_identity", ["all"])
+        values.setdefault("train_expression", ["all"])
+        values.setdefault("retain_failed_state", True)
     config = FitConfig.from_dict(values)
     if config.lm.fp64_square_root and args.dtype != "float64":
         raise ValueError("FP64 square-root requires --dtype float64")
@@ -185,13 +206,28 @@ def _run(args):
     facepoints = args.observation_schema == FACEPOINTS_SCHEMA.identifier
     if facepoints != (args.facepoints_release is not None):
         raise ValueError("Select Facepoints schema and --facepoints-release together")
-    if facepoints and (not args.dense_input or not args.dense_images or not args.overlays or args.dtype != "float64"
-                       or config.camera_mode != "estimated" or config.landmark_subset is not None):
-        raise ValueError("Facepoints protocol requires dense input, source rasters, overlays, FP64 estimated camera and all slots")
+    if args.facepoints_native:
+        if not facepoints or not args.dense_input or not args.dense_images or not config.lm.fp64_square_root:
+            raise ValueError("Native Facepoints fitting requires authenticated input, source rasters and explicit FP64 QR")
+        if bool(args.known_cameras) != (config.camera_mode == "known"):
+            raise ValueError("Native Facepoints known mode requires exactly one explicit camera record per selected ID")
+    elif facepoints and (not args.dense_input or not args.dense_images or not args.overlays or args.dtype != "float64"
+                         or config.camera_mode != "estimated" or config.landmark_subset is not None):
+        raise ValueError("Facepoints paired audit requires dense input, source rasters, overlays, FP64 estimated camera and all slots")
+    if not args.facepoints_native and (args.facepoints_weights or args.known_cameras):
+        raise ValueError("Explicit Facepoints weights and cameras require --facepoints-native")
+    if args.initialization_repetition and (not args.facepoints_native or args.diagnose_only
+            or len(set(args.initialization_repetition)) != len(args.initialization_repetition)
+            or any(not 0 <= seed < 2**64 for seed in args.initialization_repetition)):
+        raise ValueError("Independent native Facepoints initializations require distinct uint64 seeds")
+    if args.hypothetical_native_observability and args.native_observability is None:
+        raise ValueError("Hypothetical coordinates require an explicit native observability scope")
+    if args.native_observability is not None and (not config.lm.fp64_square_root or args.diagnose_only):
+        raise ValueError("Native observability requires an optimizing FP64 square-root fit")
     if args.dense_input:
         if args.observation_schema is None or args.correspondences is None:
             raise ValueError("--dense-input requires --observation-schema and --correspondences")
-        if bool(args.overlays) != bool(args.dense_images):
+        if (args.overlays and not args.dense_images) or (args.dense_images and not (args.overlays or args.facepoints_native)):
             raise ValueError("Dense overlays require both --overlays and --dense-images")
         if args.diagnose_only and (not args.overlays or args.require_convergence):
             raise ValueError("Dense diagnostics require --overlays and do not optimize")
@@ -242,9 +278,17 @@ def _run(args):
         all_ids = tuple(attempt.observation_id for attempt in dataset.attempts)
         ids = tuple(args.observation_id) if args.observation_id else _selection(all_ids, args, config.seed)
         observations = dataset.select(ids)
-        if facepoints:
-            if ids != all_ids:
-                raise ValueError("Facepoints paired experiment requires all audited IDs in order")
+        if facepoints and not args.facepoints_native and ids != all_ids:
+            raise ValueError("Facepoints paired experiment requires all audited IDs in order")
+        if args.facepoints_native:
+            uncertainty = uncertainty[[all_ids.index(identifier) for identifier in ids]]
+            if args.facepoints_weights:
+                observations = apply_measurement_weights(observations, args.facepoints_weights)
+            if args.known_cameras:
+                camera_records = read_json(args.known_cameras)
+                require_keys(camera_records, set(ids), "Known camera records")
+                observations = tuple(replace(obs, known_camera=camera_from_record(camera_records[obs.observation_id],
+                    dtype=dtype, device=model.reference.device, image_size=obs.image_size)) for obs in observations)
         source_info = {
             "source": str(args.dense_input), "schema": schema.identifier, "schema_version": schema.version,
             "provider": dataset.provider, "provider_version": dataset.provider_version,
@@ -254,7 +298,9 @@ def _run(args):
         if facepoints:
             source_info.update({"dataset_sha256": dataset.configuration["dataset_sha256"],
                                 "manifest_sha256": file_sha256(args.dense_input / "manifest.json"),
-                                "uncertainty_sha256": file_sha256(args.dense_input / "uncertainty_px.npz")})
+                                "uncertainty_sha256": file_sha256(args.dense_input / "uncertainty_px.npz"),
+                                "weight_policy_sha256": file_sha256(args.facepoints_weights) if args.facepoints_weights else None,
+                                "known_camera_records_sha256": file_sha256(args.known_cameras) if args.known_cameras else None})
     else:
         observations, samples, source_info = _real_input(args, config, dtype, model.reference.device)
     if not observations:
@@ -280,10 +326,20 @@ def _run(args):
         print(f"{item.stage} step {item.stage_iteration} (total {item.iteration}) "
               f"loss={item.losses.total:.6g} RMS={item.reprojection.rms_px:.4f} px", flush=True)
 
+    device = model.reference.device
+    if args.facepoints_native and device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
     result = fit_identity(model, observations, config, progress=log, correspondences=mapping)
     runtime = result.runtime | {
         "input": source_info, "model_loading_seconds": load_seconds,
     }
+    if args.facepoints_native:
+        runtime["native_observations"] = {
+            "measured_visibility_status": "unavailable" if all(o.visibility is None for o in observations) else "supplied",
+            "anatomical_constraints_status": "unavailable",
+            "requested_initialization_repetitions": args.initialization_repetition,
+        }
+        runtime["cuda_peak_reserved_bytes"] = torch.cuda.max_memory_reserved(device) if device.type == "cuda" else None
     result = replace(result, runtime=runtime)
     with publish_directory(args.output, completion="result.json") as stage:
         if mapping is not None:
@@ -301,6 +357,28 @@ def _run(args):
             elif args.overlays:
                 write_overlays(stage, model, result, observations, args.overlays, samples)
         _write_result(stage, result)
+    if args.native_observability is not None:
+        for at in ("initial", "final"):
+            if getattr(result, at) is None or not any(stage.active_groups for stage in result.stages):
+                report = {"status": "unavailable", "reason": result.reason}
+            else:
+                operations = OperationTimings(device)
+                if device.type == "cuda":
+                    torch.cuda.synchronize(device)
+                    torch.cuda.reset_peak_memory_stats(device)
+                start = perf_counter()
+                spectrum = native_observability(model, observations, result, at=at, scope=args.native_observability,
+                                                 correspondences=mapping, operations=operations,
+                                                 hypothetical=args.hypothetical_native_observability,
+                                                 joint_parameter_limit=args.joint_diagnostic_parameter_limit)
+                report = {"status": "completed", "diagnostics": spectrum, "operations": operations.record(),
+                          "elapsed_seconds": perf_counter() - start,
+                          "cuda_peak_allocated_bytes": torch.cuda.max_memory_allocated(device) if device.type == "cuda" else None,
+                          "cuda_peak_reserved_bytes": torch.cuda.max_memory_reserved(device) if device.type == "cuda" else None}
+            write_json_atomic(args.output / f"observability-{at}.json", report)
+    if args.initialization_repetition:
+        _initialization_repetitions(args.output, model, observations, config, mapping, result,
+                                    args.initialization_repetition, log)
     if result.status in FAILED_STATUSES:
         print(f"Failed fit: {result.reason}", file=sys.stderr)
         return 1
@@ -318,6 +396,36 @@ def _run(args):
     print(f"{result.status} with {len(observations)} observations: "
           f"RMS {initial_rms:.4f} -> {final_rms:.4f} px")
     return 0
+
+
+def _initialization_repetitions(output, model, observations, config, mapping, primary, seeds, progress):
+    """Compare independent fitted states on identical authenticated measurements."""
+    from .benchmark.metrics import vertex_errors
+
+    reference_mesh = None if primary.final is None else model.neutral(primary.final.identity)
+    records = []
+    root = output / "initializations"
+    root.mkdir()
+    for seed in seeds:
+        print(f"Independent initialization seed {seed}", flush=True)
+        initial = seeded_native_initialization(model, observations, config, seed)
+        fit = fit_identity(model, observations, config, initial=initial, progress=progress, correspondences=mapping)
+        fit = replace(fit, runtime=fit.runtime | {"initialization_seed": seed,
+            "input": primary.runtime["input"]})
+        save_result(root / str(seed), fit)
+        mesh = None if fit.final is None else model.neutral(fit.final.identity)
+        records.append({
+            "seed": seed, "fit_status": fit.status, "reason": fit.reason,
+            "final_reprojection": None if fit.final_reprojection is None else fit.final_reprojection.overall.rms_px,
+            "neutral_difference_from_primary": None if mesh is None or reference_mesh is None else
+                vertex_errors(mesh, reference_mesh, detailed=True),
+            "identity_difference_l2": None if fit.final is None or primary.final is None else
+                float(np.linalg.norm(fit.final.identity - primary.final.identity)),
+        })
+        write_json_atomic(root / "variability.json", {
+            "reference_fit_status": primary.status, "requested_seeds": seeds, "completed_fits": records,
+            "interpretation": "Comparison between fitted states in the same native coordinates",
+        })
 
 
 def main(argv: Sequence[str] | None = None):

@@ -2,8 +2,10 @@
 
 import os
 from pathlib import Path
+from contextlib import contextmanager
 import platform
 import shutil
+import signal
 import subprocess
 from threading import Event, Lock, Thread
 from time import perf_counter
@@ -199,3 +201,49 @@ class CaseMeasurements:
                        for name, row in self.phases.items()},
         }
         return timing, memory
+
+
+
+class StudyInterrupted(BaseException):
+    def __init__(self, signum):
+        super().__init__(signal.Signals(signum).name)
+        self.exit_code = 128 + signum
+
+
+@contextmanager
+def study_signals():
+    """Interrupt the active Python computation and restore inherited handlers."""
+    def interrupt(signum, _frame):
+        raise StudyInterrupted(signum)
+
+    signals = (signal.SIGINT, signal.SIGTERM)
+    previous = {signum: signal.signal(signum, interrupt) for signum in signals}
+    try:
+        yield
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+
+
+def stream_progress(path, message):
+    print(message, flush=True)
+    with Path(path).open("a", encoding="utf-8") as log:
+        log.write(message + "\n")
+
+
+def native_study_source(model, revision):
+    import gnm.shape
+    from .storage import digest_json, file_digest
+
+    roots = {"persona_lab": Path(__file__).resolve().parents[1],
+             "gnm_shape": Path(gnm.shape.__file__).resolve().parent}
+    source = {f"{name}/{path.relative_to(root).as_posix()}": file_digest(path)
+              for name, root in roots.items() for path in sorted(root.rglob("*.py"))}
+    hardware = environment(model.reference.device)
+    gpu = hardware["gpu"]
+    stable = {key: hardware[key] for key in ("platform", "pytorch", "numpy", "python", "cpu_model",
+        "torch_threads", "torch_interop_threads", "thread_environment", "pytorch_cuda_runtime", "determinism")}
+    if gpu is not None:
+        stable["gpu"] = {key: gpu[key] for key in ("name", "device", "compute_capability", "driver_version")}
+    return {"revision": revision, "source_sha256": digest_json(source),
+            "device": str(model.reference.device), "dtype": "float64", "environment": stable}

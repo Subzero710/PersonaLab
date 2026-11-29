@@ -302,3 +302,143 @@ def main(argv: Sequence[str] | None = None):
 
 if __name__ == "__main__":
     main()
+
+
+
+def _valid_pixel_pairs(points, camera):
+    """Project finite positive-depth locations and explicitly mark nonprojectable slots."""
+    import torch
+    from ..camera import project, world_to_camera
+    from ..coordinates import gnm_to_frontal_axes
+
+    axes = gnm_to_frontal_axes(points)
+    good = torch.ones(len(points), dtype=torch.bool, device=points.device)
+    if isinstance(camera, PerspectiveCamera):
+        good = world_to_camera(axes, camera.rotation, camera.translation)[:, 2] > 0
+    result = points.new_zeros((len(points), 2))
+    if bool(good.any()):
+        result[good] = project(axes[good], camera)
+    return result, good
+
+
+def evaluate_native_state(model, truth, fit, snapshot, observations, clean, *,
+                          correspondences, reference_definitions, physical_visibility=False, visibility_cache=None):
+    """Score actual training targets, independent oracle locations and every native vertex."""
+    import torch
+    from ..coordinates import gnm_to_frontal_axes
+    from ..fitting.observations import prepare_observations
+    from ..fitting.parameters import copy_camera
+    from ..geometry_visibility import surface_visibility
+    from ..gnm_geometry import load_sparse_landmarks
+    from .metrics import native_coefficient_errors, native_vertex_errors, projection_summary
+
+    if snapshot is None:
+        return None
+    visibility_cache = {} if visibility_cache is None else visibility_cache
+    data = prepare_observations(observations, model.reference, fit.config, model=model,
+                                correspondences=correspondences)
+    if fit.observation_ids != data.ids or tuple(x.observation_id for x in clean) != data.ids:
+        raise ValueError("Metric observation identifiers or ordering differ from the fit")
+    support = model.reference.new_zeros((model.head.num_vertices,), dtype=torch.bool)
+    if data.surface is None:
+        sparse = load_sparse_landmarks(model.head)
+        indices = torch.as_tensor(sparse.indices, device=support.device, dtype=torch.long)
+        weights = model.tensor(sparse.weights)
+        def training_points(mesh):
+            return (mesh[indices] * weights[..., None]).sum(dim=-2)
+    else:
+        indices = torch.as_tensor(data.surface.indices, device=support.device, dtype=torch.long)
+        weights = model.tensor(data.surface.weights)
+        training_points = data.surface.evaluate
+    active_rows = data.gnm_indices[data.eligible].unique()
+    support[indices[active_rows][weights[active_rows] > 0]] = True
+    references = {name: definition.bind(model) for name, definition in reference_definitions.items()}
+    ref_overlap = {}
+    for name, bound in references.items():
+        index = torch.as_tensor(bound.indices, device=support.device)
+        active = torch.as_tensor(bound.weights > 0, device=support.device)
+        ref_overlap[name] = int((support[index] & active).any(dim=1).sum())
+
+    def cpu(tensor):
+        return tensor.detach().cpu().numpy()
+    def summary(x, y, mask):
+        return projection_summary(cpu(x), cpu(y), cpu(mask))
+    head = model.head
+    identity = model.tensor(snapshot.identity)
+    expression = model.tensor(snapshot.expression)
+    rotations = model.tensor(snapshot.rotations)
+    translation = model.tensor(snapshot.translation)
+    rest = torch.zeros_like(rotations[0])
+    origin = torch.zeros_like(translation[0])
+    by_view = []
+    with torch.no_grad(), torch.autocast(model.reference.device.type, enabled=False):
+        neutral = native_vertex_errors(model, model.neutral(identity), model.neutral(truth.identity))
+        for i, (measurement, reference, true_camera) in enumerate(zip(observations, clean, truth.cameras, strict=True)):
+            camera = copy_camera(snapshot.cameras[i], device=model.reference.device)
+            achieved = head(identity, expression[i], rotations[i], translation[i])
+            expected = head(truth.identity, truth.expressions[i], truth.rotations[i], truth.translations[i])
+            a, va = _valid_pixel_pairs(achieved, camera)
+            b, vb = _valid_pixel_pairs(expected, true_camera)
+            both = va & vb
+            predicted, valid = _valid_pixel_pairs(training_points(achieved), camera)
+            ordered = data.gnm_indices[i]
+            active = data.eligible[i] & valid[ordered]
+            training = summary(predicted[ordered], measurement.landmarks, active)
+            noiseless = summary(predicted[ordered], reference.landmarks, active)
+            eval_points = {}
+            for name, bound in references.items():
+                aa, av = _valid_pixel_pairs(bound.evaluate(achieved), camera)
+                bb, bv = _valid_pixel_pairs(bound.evaluate(expected), true_camera)
+                eval_points[name] = summary(aa, bb, av & bv)
+            visible = occluded = None
+            if physical_visibility:
+                if i not in visibility_cache:
+                    axes = gnm_to_frontal_axes(expected)
+                    visibility_cache[i] = surface_visibility(axes, head.triangles, axes, true_camera)
+                physical = visibility_cache[i]
+                visible = summary(a, b, both & physical.visible)
+                occluded = summary(a, b, both & physical.in_raster & physical.occluded)
+            if data.surface is not None:
+                regions = [point.region for point in measurement.schema.points]
+            else:
+                regions = [entry.region.value for entry in measurement.correspondences.entries]
+            region_summary = {
+                label: summary(predicted[ordered], measurement.landmarks,
+                               active & torch.tensor([r == label for r in regions], device=active.device))
+                for label in dict.fromkeys(regions)
+            }
+            by_view.append({
+                "observation_id": measurement.observation_id, "training_correspondence_reprojection": training,
+                "training_regions": region_summary, "noiseless_training_reference_reprojection": noiseless,
+                "oracle_evaluation": eval_points, "full_mesh_reprojection": summary(a, b, both),
+                "held_out_vertex_reprojection": summary(a, b, both & ~support),
+                "visible_full_mesh_reprojection": visible, "occluded_full_mesh_reprojection": occluded,
+                "posed_geometry": native_vertex_errors(model, cpu(achieved), cpu(expected)),
+                "expression_deformed_geometry": native_vertex_errors(
+                    model, cpu(head(identity, expression[i], rest, origin)),
+                    cpu(head(truth.identity, truth.expressions[i], rest, origin))),
+                "pose_geodesic_deg": dict(zip(head.joint_names,
+                    rotation_errors_deg(snapshot.rotations[i], cpu(truth.rotations[i])).tolist(), strict=True)),
+                "rotation_vector_error_rad": (snapshot.rotations[i] - cpu(truth.rotations[i])).tolist(),
+                "root_translation_error_m": (snapshot.translation[i] - cpu(truth.translations[i])).tolist(),
+                "camera": _camera_errors(camera, true_camera),
+                "visibility_counts": None if getattr(reference, "visibility", None) is None else {
+                    "visible": int((reference.visibility == 1).sum()),
+                    "occluded": int((reference.visibility == 0).sum()),
+                    "unavailable": int((reference.visibility < 0).sum()),
+                },
+            })
+    return {
+        "format": "personalab-native-recovery-metrics-v1", "units": METRIC_UNITS | {"geometry_detail": "mm"},
+        "training": "unweighted Euclidean pixels on the actual fixed fitting mask",
+        "full_mesh": "all homologous native vertices with positive depth in both perspective cameras; off-raster included",
+        "visible_mesh": "truth visibility and raster inclusion; estimate must project with valid depth",
+        "held_out_vertices": "native vertices outside the union of all active training support",
+        "held_out_vertex_count": int((~support).sum()), "oracle_locations_with_training_vertex_support": ref_overlap,
+        "anatomical_constraints": {"status": "unavailable", "reason": "No verified optimizer-ready GNM definitions"},
+        "identity": native_coefficient_errors(snapshot.identity, cpu(truth.identity), tuple(head.identity_names),
+                                             trainable=fit.selection.identity, regions=gnm_utils.identity_regions_indices(head)),
+        "expression": native_coefficient_errors(snapshot.expression, cpu(truth.expressions), tuple(head.expression_names),
+                                               trainable=fit.selection.expression, regions=gnm_utils.expression_regions_indices(head)),
+        "neutral_geometry": neutral, "observations": by_view,
+    }

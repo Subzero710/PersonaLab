@@ -1,15 +1,16 @@
 """Levenberg–Marquardt fitting in the existing native parameterization."""
 
 from dataclasses import dataclass, replace
+from functools import partial
 import math
 
 import torch
 
 from .losses import lm_dtype, project_landmarks, regularization_residual, weighted_landmark_residuals
-from .monitoring import Linearization, OptimizationUpdate, Trial, finite_norm
+from .monitoring import Linearization, OptimizationUpdate, Trial, finite_norm, measure_operation
 from .parameters import FOCAL_PARAMETERS, InvalidGeometry, PARAMETER_GROUPS, SHARED_PARAMETERS
 from .schur import BlockVector, NormalBlocks, column_scales, damped_schur_step
-from .square_root import SquareRootBlocks, square_root_step
+from .square_root import SquareRootBlocks, compress_observation_rows, square_root_step
 from .batched_jacobian import batch_jacobian, residual_fp32_batch, residual_fp64_batch
 from .jacobian_columns import independent_column_jacobian
 
@@ -170,7 +171,7 @@ def normal_blocks(model, data, parameters, layout, base, position, *, operations
 
 @torch.no_grad()
 def square_root_blocks(data, parameters, layout, position, *, operations=None):
-    residuals, jacobians = [], []
+    residuals = jacobians = None
     batch = parameters.config.batch_size
     for start in range(0, len(data), batch):
         stop = min(len(data), start + batch)
@@ -178,11 +179,18 @@ def square_root_blocks(data, parameters, layout, position, *, operations=None):
             residual, jacobian = batch_jacobian(data, parameters, layout, position, start, stop)
         else:
             with operations.measure("observation_jacobian_batch"):
-                residual, jacobian = batch_jacobian(data, parameters, layout, position, start, stop)
+                residual, jacobian = batch_jacobian(data, parameters, layout, position, start, stop, operations=operations)
         if operations is not None:
             operations.counts["observation_jacobian"] += stop - start
-        residuals.append(residual)
-        jacobians.append(jacobian)
+        if parameters.config.lm.row_compression:
+            with measure_operation(operations, "observation_row_compression"):
+                residual, jacobian = compress_observation_rows(jacobian, residual)
+        if residuals is None:
+            residuals = residual.new_empty((len(data), *residual.shape[1:]))
+            jacobians = jacobian.new_empty((len(data), *jacobian.shape[1:]))
+        residuals[start:stop].copy_(residual)
+        jacobians[start:stop].copy_(jacobian)
+        del residual, jacobian
     options = {}
     if parameters.config.lm.fp64_square_root:
         prior = BlockVector(torch.zeros_like(position.identity), torch.zeros_like(position.local))
@@ -195,12 +203,12 @@ def square_root_blocks(data, parameters, layout, position, *, operations=None):
             prior.local[:, columns], slopes.local[:, columns] = residual, slope
         if bool(slopes.identity.any() | slopes.local.any()):
             options = {"prior_residual": prior, "prior_slope": slopes}
-    return SquareRootBlocks.create(torch.cat(jacobians), torch.cat(residuals), position.identity.numel(), batch, **options)
+    return SquareRootBlocks.create(jacobians, residuals, position.identity.numel(), batch, **options)
 
 
 def bound_mask(position, gradient, expression_slice, limit):
     mask = torch.zeros_like(position.local, dtype=torch.bool)
-    if expression_slice is not None:
+    if expression_slice is not None and limit is not None:
         expression = position.local[:, expression_slice]
         g = gradient.local[:, expression_slice]
         mask[:, expression_slice] = ((expression <= -limit) & (g > 0)) | ((expression >= limit) & (g < 0))
@@ -226,7 +234,7 @@ def _candidate(position, step, expression_slice, limit):
     local = (position.local.to(step.local.dtype) + step.local).to(position.local.dtype)
     if not torch.isfinite(identity).all() or not torch.isfinite(local).all():
         raise FloatingPointError("Nonfinite trial parameter coordinates")
-    if expression_slice is not None:
+    if expression_slice is not None and limit is not None:
         local[:, expression_slice].clamp_(-limit, limit)
     return BlockVector(identity, local)
 
@@ -267,7 +275,7 @@ def _trial_focal_displacement(layout, position, step, scales):
 
 
 def _trial_step(model, data, parameters, base, position, layout, system, scales, step,
-                expression_slice, current_loss, measurements):
+                expression_slice, current_loss, measurements, *, operations=None):
     norm = scaled = predicted = actual = ratio = None
     try:
         point = _candidate(position, step, expression_slice, parameters.config.expression_limit)
@@ -279,9 +287,10 @@ def _trial_step(model, data, parameters, base, position, layout, system, scales,
         predicted = reduction
         if predicted <= 0:
             return None, "nonpositive_predicted_reduction", (norm, scaled, predicted, actual, ratio)
-        values, stats = measurements.evaluate(
-            model, data, parameters, candidate=layout.unpack(base, point), least_squares=True,
-        )
+        with measure_operation(operations, "trial_objective"):
+            values, stats = measurements.evaluate(
+                model, data, parameters, candidate=layout.unpack(base, point), least_squares=True,
+            )
         actual = current_loss - values.total
         gain = actual / predicted
         if not math.isfinite(gain):
@@ -318,7 +327,7 @@ def fit_stage(model, data, parameters, stage, groups, values, stats, measurement
     profile_options = {"operations": operations} if operations is not None else {}
     best, stale = values.total, 0
     square_root = options.uses_square_root
-    solve_step = square_root_step if square_root else damped_schur_step
+    solve_step = partial(square_root_step, operations=operations) if square_root else damped_schur_step
     scale_columns = (lambda system, floor: system.scales(floor)) if square_root else column_scales
     for index in range(stage.iterations):
         measurements.jacobian_evaluations += 1
@@ -334,6 +343,8 @@ def fit_stage(model, data, parameters, stage, groups, values, stats, measurement
                 "shared_parameters": position.identity.numel(), "local_parameters_per_observation": position.local.shape[1],
                 "local_coordinate_widths": dict(zip(layout.names, layout.widths, strict=True)),
                 "landmark_residual_coordinates": 2 * int(data.counts.sum()),
+                "stored_rows_per_observation": system.residual.shape[1],
+                "row_compression": options.row_compression,
                 "active_prior_coordinates": 0 if system.prior_slope is None else
                     int(torch.count_nonzero(system.prior_slope.identity) + torch.count_nonzero(system.prior_slope.local)),
             })
@@ -421,18 +432,18 @@ def fit_stage(model, data, parameters, stage, groups, values, stats, measurement
                 with measurements.time("linear_solve"):
                     step, condition = solve_step(system, scales, damping, fixed_local)
             except (FloatingPointError, RuntimeError) as error:
-                measurements.trials.append(Trial(
+                measurements.add_trial(Trial(
                     stage.name, index, trial, damping, False, str(error), scaled_norm,
                     None, None, None, None, {},
                 ))
                 raise
             candidate, reason, reductions = _trial_step(
                 model, data, parameters, base, position, layout, system, scales, step,
-                expression_slice, values.total, measurements,
+                expression_slice, values.total, measurements, operations=operations,
             )
             native_step, scaled_step, predicted, actual, ratio = reductions
             focal = _trial_focal_displacement(layout, position, step, scales) if native_step is not None else None
-            measurements.trials.append(Trial(
+            measurements.add_trial(Trial(
                 stage.name, index, trial, damping, candidate is not None, reason, scaled_norm,
                 native_step, predicted, actual, ratio, condition, scaled_step, focal,
             ))
@@ -440,6 +451,7 @@ def fit_stage(model, data, parameters, stage, groups, values, stats, measurement
                 position, values, stats = candidate
                 layout.commit(parameters, position)
                 measurements.last_objective = values
+                measurements.accepted_stats = stats
                 measurements.updates.append(OptimizationUpdate(
                     stage.name, index + 1, native_step, scaled_step, parameters.focal_factors(),
                 ))

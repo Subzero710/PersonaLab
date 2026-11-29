@@ -1865,5 +1865,8 @@ Passing post-fix runs are required before reporting a clean suite.
 
 ## Dense facial observations
 
+[Native fitting and benchmarks](docs/native-fitting.md) covers the numerical protocol,
+scalable observability and authenticated Facepoints fitting.
+
 See [dense GNM observations](docs/dense-gnm.md) for extraction, schemas and fitting diagnostics,
 and [provider research](docs/dense-gnm-research.md) for the GNM release and correspondence evidence.

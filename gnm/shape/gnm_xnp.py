@@ -942,7 +942,11 @@ class GNM(gnm_base.GNMBase):
     """
     xnp = self.xnp
     num_vertices = self.num_vertices
-    keep_vertices = xnp.asarray(keep_vertices, dtype=xnp.int32)
+    device_kwargs = (
+        {'device': self.template_vertex_positions.device}
+        if enp.lazy.is_torch_xnp(xnp) else {}
+    )
+    keep_vertices = xnp.asarray(keep_vertices, dtype=xnp.int32, **device_kwargs)
 
     self.template_vertex_positions = gnm_common.take(
         self.template_vertex_positions, keep_vertices, axis=0, xnp=xnp
@@ -1050,8 +1054,12 @@ def _scatter_indices(keep_vertices, num_vertices, xnp) -> Any:
         jnp.arange(len(keep_vertices), dtype=jnp.int32)
     )
   elif enp.lazy.is_torch_xnp(xnp):
-    mapper = xnp.full((num_vertices,), -1, dtype=xnp.int32)
-    mapper[keep_vertices] = xnp.arange(len(keep_vertices), dtype=xnp.int32)
+    mapper = xnp.full(
+        (num_vertices,), -1, dtype=xnp.int32, device=keep_vertices.device
+    )
+    mapper[keep_vertices] = xnp.arange(
+        len(keep_vertices), dtype=xnp.int32, device=keep_vertices.device
+    )
     return mapper
   else:
     mapper = np.full((num_vertices,), -1, dtype=np.int32)

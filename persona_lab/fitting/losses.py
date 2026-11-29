@@ -110,6 +110,10 @@ def _weighted(normalized, data, start, stop, *, dtype=torch.float64):
 def regularization_residual(parameters, name, value, start=0, stop=None):
     """Return the residual and diagonal slope for one selected coordinate group."""
     group = PARAMETER_GROUPS[name]
+    if name in parameters.region_weights:
+        strength = parameters.region_weights[name].to(lm_dtype(parameters.config))
+        slope = (strength / getattr(parameters, name).numel()).sqrt()
+        return value.to(lm_dtype(parameters.config)) * slope, slope
     strength = 0.0 if name in FOCAL_PARAMETERS else getattr(parameters.config, f"{group}_weight")
     if strength == 0:
         return torch.zeros_like(value, dtype=lm_dtype(parameters.config)), 0.0
@@ -137,7 +141,7 @@ def _statistics(squared_pixels, counts):
     return Reprojection(overall, observations)
 
 
-def evaluate_objective(model, data, parameters, active=(), *, candidate=None, least_squares=False):
+def evaluate_objective(model, data, parameters, active=(), *, candidate=None, least_squares=False, operations=None):
     """Backpropagate each batch, then apply the global regularizers once."""
     batch_size = parameters.config.batch_size
     dtype = lm_dtype(parameters.config) if least_squares else model.reference.dtype
@@ -149,9 +153,12 @@ def evaluate_objective(model, data, parameters, active=(), *, candidate=None, le
             values = None if candidate is None else candidate.batch(start, stop)
             if least_squares and parameters.config.lm.uses_square_root:
                 from .batched_jacobian import residual_fp32_batch, residual_fp64_batch
-                residual = residual_fp64_batch if parameters.config.lm.fp64_square_root else residual_fp32_batch
-                normalized, pixel_residual = residual(data, parameters, start, stop,
-                    parameters.values().batch(start, stop) if values is None else values)
+                values = parameters.values().batch(start, stop) if values is None else values
+                if parameters.config.lm.fp64_square_root:
+                    normalized, pixel_residual = residual_fp64_batch(data, parameters, start, stop, values,
+                                                                      operations=operations)
+                else:
+                    normalized, pixel_residual = residual_fp32_batch(data, parameters, start, stop, values)
                 projected = None
             else:
                 state = parameters.state(start, stop, values)

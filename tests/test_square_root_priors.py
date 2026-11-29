@@ -3,16 +3,17 @@ import pytest
 import torch
 
 from persona_lab.fitting.schur import BlockVector
-from persona_lab.fitting.square_root import SquareRootBlocks, square_root_step
+from persona_lab.fitting.square_root import SquareRootBlocks, compress_observation_rows, square_root_step
 
 
 @pytest.mark.parametrize('device', ['cpu', 'cuda:0'])
 @pytest.mark.parametrize('p,q', [(4, 3), (0, 3), (4, 0)])
 @pytest.mark.parametrize('batch', [1, 3, 5])
-def test_regularized_qr_matches_dense(device, p, q, batch):
+@pytest.mark.parametrize('compression', [False, True])
+def test_regularized_qr_matches_dense(device, p, q, batch, compression):
     if device.startswith('cuda') and not torch.cuda.is_available():
         pytest.skip('CUDA unavailable')
-    n, m = 5, 8
+    n, m = 5, 12
     gen = torch.Generator().manual_seed(71)
     def rand(*shape):
         return torch.randn(shape, generator=gen, dtype=torch.float64).to(device)
@@ -23,7 +24,10 @@ def test_regularized_qr_matches_dense(device, p, q, batch):
         slope.identity[-1] = residual.identity[-1] = 0
     if q:
         slope.local[:, -1] = residual.local[:, -1] = 0
-    system = SquareRootBlocks.create(torch.cat((a, b), -1), r, p, batch,
+    j = torch.cat((a, b), -1)
+    rr, jj = compress_observation_rows(j, r) if compression else (r, j)
+    torch.testing.assert_close(rr.square().sum(), r.square().sum(), rtol=1e-12, atol=1e-12)
+    system = SquareRootBlocks.create(jj, rr, p, batch,
                                      prior_residual=residual, prior_slope=slope)
     scales = system.scales(1e-12)
     fixed = torch.zeros_like(b[:, 0], dtype=torch.bool)

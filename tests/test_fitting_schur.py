@@ -7,6 +7,7 @@ import torch
 
 from persona_lab.fitting.configuration import LevenbergMarquardtConfig
 from persona_lab.fitting.levenberg_marquardt import StageCoordinates, _trial_step, bound_mask
+from persona_lab.fitting.monitoring import OperationTimings
 from persona_lab.fitting.parameters import ParameterValues
 from persona_lab.fitting.schur import BlockVector, NormalBlocks, column_scales, damped_schur_step
 
@@ -83,7 +84,8 @@ def test_factorization_failure_is_explicit():
         damped_schur_step(system, scales, 1e-4, torch.zeros_like(scales.local, dtype=torch.bool))
 
 
-def test_acceptance_uses_projected_step_in_the_model_dtype():
+@pytest.mark.parametrize("instrumented", [False, True])
+def test_acceptance_uses_projected_step_in_the_model_dtype(instrumented):
     identity = torch.empty(0, dtype=torch.float32)
     expression = torch.tensor([[0.9]], dtype=torch.float32)
     position = BlockVector(identity, expression)
@@ -101,14 +103,17 @@ def test_acceptance_uses_projected_step_in_the_model_dtype():
     old_coordinate = expression.item()
     target = old_coordinate + 5
 
+    evaluations = []
     def evaluate(*args, candidate, **kwargs):
+        evaluations.append(candidate.expression.item())
         assert candidate.expression.item() == 1.0
         return SimpleNamespace(total=(candidate.expression.item() - target) ** 2), None
 
     scales = BlockVector(step.identity, step.local.new_full((1, 1), 2))
+    operations = OperationTimings(torch.device("cpu")) if instrumented else None
     result, reason, (norm, scaled, predicted, actual, ratio) = _trial_step(
         None, None, parameters, base, position, layout, blocks, scales, step, slice(0, 1),
-        (old_coordinate - target) ** 2, SimpleNamespace(evaluate=evaluate),
+        (old_coordinate - target) ** 2, SimpleNamespace(evaluate=evaluate), operations=operations,
     )
     expected = 1.0 - old_coordinate
     assert result is not None and reason == "accepted"
@@ -118,6 +123,9 @@ def test_acceptance_uses_projected_step_in_the_model_dtype():
     assert predicted == pytest.approx(10 * expected - expected ** 2)
     assert actual == pytest.approx(predicted)
     assert ratio == pytest.approx(1)
+    assert evaluations == [1.0]
+    if operations is not None:
+        assert operations.record()["calls"] == {"trial_objective": 1}
 
 
 def test_bound_mask_only_freezes_outward_expression_directions():

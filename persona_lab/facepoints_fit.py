@@ -1,11 +1,12 @@
 """Explicit, non-commercial Facepoints620 fitting input and paired diagnostics."""
 from pathlib import Path
+from dataclasses import replace
 from hashlib import sha256
 
 import numpy as np
 import torch
 
-from .benchmark.storage import digest_json, read_json, read_arrays, write_json
+from .benchmark.storage import digest_json, read_json, read_arrays, require_keys, write_json
 from .camera import project
 from .coordinates import gnm_to_frontal_axes
 from .dense_dataset import load_dense_dataset
@@ -116,6 +117,28 @@ def load_inputs(model, directory, mapping_path, release, images):
                     ('weights', 'visibility', 'confidence', 'presence', 'known_camera', 'camera_initialization'))):
             raise ValueError(f"Facepoints equal-weight complete raster protocol violated: {obs.observation_id}")
     return dataset, mapping, std, samples
+
+
+def apply_measurement_weights(observations, path):
+    """Apply explicit user-supplied masks and weights to authenticated raster coordinates."""
+    records = read_json(path)
+    require_keys(records, {observation.observation_id for observation in observations},
+                 "Explicit Facepoints weighting")
+    result = []
+    for observation in observations:
+        identifier = observation.observation_id
+        record = records[identifier]
+        require_keys(record, {"validity", "weights"}, f"Facepoints weights for {identifier}")
+        validity, weights = record["validity"], record["weights"]
+        count = len(observation.schema.points)
+        if (not isinstance(validity, list) or len(validity) != count or any(type(item) is not bool for item in validity)
+                or not isinstance(weights, list) or len(weights) != count
+                or any(type(item) not in (int, float) for item in weights)):
+            raise ValueError(f"{identifier} requires a boolean mask and numeric weight for each published slot")
+        mask = observation.validity.new_tensor(validity)
+        result.append(replace(observation, validity=observation.validity & mask,
+                              weights=observation.landmarks.new_tensor(weights)))
+    return tuple(result)
 
 
 def residual_statistics(values):

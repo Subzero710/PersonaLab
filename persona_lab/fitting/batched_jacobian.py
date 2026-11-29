@@ -13,6 +13,7 @@ from .parameters import InvalidGeometry
 from . import precision_geometry as pg
 from .losses import _landmark_residuals, project_landmark_batches
 from .jacobian_columns import independent_column_jacobian
+from .monitoring import measure_operation
 
 
 def _require_supported(parameters, layout):
@@ -39,7 +40,7 @@ def _batched_inputs(parameters, start, stop, values):
     identity = initial.identity.expand(count, -1).index_copy(1, parameters.identity_indices,
                                                             values.identity.expand(count, -1))
     expression = initial.expression[start:stop].index_copy(1, parameters.expression_indices, values.expression)
-    rotations = initial.rotations[start:stop].index_copy(1, parameters.head_indices, values.pose[:, None, :])
+    rotations = initial.rotations[start:stop].index_copy(1, parameters.joint_indices, values.pose[:, None, :])
     camera, matrices = parameters.fp32_camera_batch
     camera = replace(camera, rotation=camera.rotation[start:stop],
                      translation=camera.translation[start:stop],
@@ -68,7 +69,7 @@ def fp32_geometry_batch(parameters, start, stop, values):
     return rotated, camera, landmarks
 
 
-def residual_fp64_batch(data, parameters, start, stop, values):
+def residual_fp64_batch(data, parameters, start, stop, values, *, operations=None):
     """Native GNM sparse forward and standard projection, wholly in FP64."""
     if not parameters.config.lm.fp64_square_root:
         raise ValueError("Select the FP64 square-root protocol explicitly")
@@ -77,9 +78,11 @@ def residual_fp64_batch(data, parameters, start, stop, values):
     args = parameters.geometry(start, stop, values, batched_identity=True)
     if any(t.dtype != torch.float64 for t in args):
         raise ValueError("FP64 square-root requires FP64 geometry")
-    landmarks = parameters.landmark_geometry(*args)
-    projected = project_landmark_batches(landmarks, parameters.native_camera_batches(start, stop, values),
-                                         data.ids[start:stop])
+    with measure_operation(operations, "native_geometry"):
+        landmarks = parameters.landmark_geometry(*args)
+    with measure_operation(operations, "projection"):
+        projected = project_landmark_batches(landmarks, parameters.native_camera_batches(start, stop, values),
+                                             data.ids[start:stop])
     return _landmark_residuals(projected, data, start, stop)
 
 
@@ -124,12 +127,14 @@ def residual_fp32_batch(data, parameters, start, stop, values):
 
 
 @torch.enable_grad()
-def batch_jacobian(data, parameters, layout, position, start, stop, *, legacy_absolute=False):
+def batch_jacobian(data, parameters, layout, position, start, stop, *,
+                   legacy_absolute=False, base=None, operations=None):
     _require_supported(parameters, layout)
     count = stop - start
     width = position.identity.numel()
     point = torch.cat((position.identity.expand(count, -1), position.local[start:stop]), dim=1).detach().requires_grad_()
-    values = replace(parameters.values().batch(start, stop), **{
+    base = parameters.values() if base is None else base
+    values = replace(base.batch(start, stop), **{
         name: point[:, :width][:, columns] for name, columns in layout.shared_columns()
     }, **{
         name: point[:, width:][:, columns] for name, columns in layout.columns()
@@ -137,7 +142,7 @@ def batch_jacobian(data, parameters, layout, position, start, stop, *, legacy_ab
     if parameters.config.lm.fp64_square_root:
         if legacy_absolute:
             raise ValueError("FP32 legacy probe is not defined for FP64 square-root")
-        normalized, _ = residual_fp64_batch(data, parameters, start, stop, values)
+        normalized, _ = residual_fp64_batch(data, parameters, start, stop, values, operations=operations)
     elif legacy_absolute:
         # Explicit diagnostic only: V6.1-style absolute raster residual.
         rotated, camera, _ = fp32_geometry_batch(parameters, start, stop, values)

@@ -1,15 +1,20 @@
 """Local Jacobian diagnostics for the active native parameter selection."""
 
+from collections import defaultdict
+from dataclasses import replace
+from itertools import combinations
 import math
 from functools import partial
 
 import torch
 
 from ..benchmark.configuration import finite_number
+from gnm.shape import gnm_utils
 from .configuration import GROUPS
 from .initialization import initialize
 from .losses import lm_dtype
-from .levenberg_marquardt import StageCoordinates, observation_jacobian
+from .levenberg_marquardt import StageCoordinates, observation_jacobian, observation_residual
+from .monitoring import measure_operation
 from .batched_jacobian import batch_jacobian
 from .observations import prepare_observations
 from .parameters import (
@@ -18,12 +23,35 @@ from .parameters import (
 from .results import ARRAY_FIELDS, FitResult
 
 
+def _nuisance_basis(nuisance, rtol, svd, atol):
+    if not nuisance.shape[1] or not nuisance.shape[0]:
+        return nuisance[:, :0]
+    u, s, _ = svd(nuisance, full_matrices=False)
+    return u[:, s > torch.maximum(s[0] * rtol, s.new_tensor(atol))]
+
+
 def _remove_nuisance(identity, nuisance, rtol, svd=torch.linalg.svd, *, atol=0.0):
     if not nuisance.shape[1]:
         return identity
-    u, s, _ = svd(nuisance, full_matrices=False)
-    basis = u[:, s > torch.maximum(s[0] * rtol, s.new_tensor(atol))]
+    basis = _nuisance_basis(nuisance, rtol, svd, atol)
     return identity - basis @ (basis.mT @ identity)
+
+
+def _observation_jacobians(data, parameters, layout, base, position, operations=None):
+    if not parameters.config.lm.uses_square_root:
+        for index in range(len(data)):
+            with measure_operation(operations, "diagnostic_jacobian"):
+                _, row = observation_jacobian(data, parameters, layout, base, position, index)
+            yield row
+        return
+    batch = parameters.config.batch_size
+    for start in range(0, len(data), batch):
+        stop = min(len(data), start + batch)
+        with measure_operation(operations, "diagnostic_jacobian_batch"):
+            _, jacobians = batch_jacobian(data, parameters, layout, position, start, stop,
+                                          base=base, operations=operations)
+        for row, mask in zip(jacobians, data.eligible[start:stop], strict=True):
+            yield row[mask.repeat_interleave(2)]
 
 
 def _spectrum(matrix, values, threshold):
@@ -81,10 +109,8 @@ def _direction(identity, focal, depth, names, singular):
 
 def _focal_observability(data, parameters, layout, base, position, width, rtol, atol,
                          stage_groups=(), operations=None):
-    jacobian_at = observation_jacobian
     qr, svd, svdvals, pinv = torch.linalg.qr, torch.linalg.svd, torch.linalg.svdvals, torch.linalg.pinv
     if operations is not None:
-        jacobian_at = partial(operations.call, "diagnostic_jacobian", jacobian_at)
         qr = partial(operations.call, "qr", qr)
         svd = partial(operations.call, "svd", svd)
         svdvals = partial(operations.call, "svdvals", svdvals)
@@ -102,21 +128,7 @@ def _focal_observability(data, parameters, layout, base, position, width, rtol, 
     depth_rows, distinct_focals, raw_focal_norms = [], [], []
     active_blocks = []
     rows = 0
-    def jacobians():
-        if not parameters.config.lm.uses_square_root:
-            for index in range(len(data)):
-                yield jacobian_at(data, parameters, layout, base, position, index)[1]
-            return
-        batch = parameters.config.batch_size
-        for start in range(0, len(data), batch):
-            stop = min(len(data), start + batch)
-            args = (data, parameters, layout, position, start, stop)
-            _, jacobian = (batch_jacobian(*args) if operations is None else
-                           operations.call("diagnostic_jacobian_batch", batch_jacobian, *args))
-            for row, mask in zip(jacobian, data.eligible[start:stop], strict=True):
-                yield row[mask.repeat_interleave(2)]
-
-    for index, jacobian in enumerate(jacobians()):
+    for index, jacobian in enumerate(_observation_jacobians(data, parameters, layout, base, position, operations)):
         identity = jacobian[:, :width]
         rows += len(jacobian)
         if layout.shared_focal:
@@ -332,3 +344,333 @@ def identity_observability(model, observations, config, *, initial=None, fit=Non
             for name, matrix, values in zip(names, compressed, singular_values, strict=True)
         },
     }
+
+
+
+RELATIVE_THRESHOLDS = (1e-4, 1e-6, 1e-8, 1e-10, 1e-12)
+NUISANCE_RTOL = 1e-12
+
+
+def _native_svd(matrix, *, full_matrices):
+    options = {"driver": "gesvd"} if matrix.device.type == "cuda" else {}
+    return torch.linalg.svd(matrix, full_matrices=full_matrices, **options)
+
+
+def _decompose_error(matrix, right, rank, delta, groups):
+    basis = right[:rank]
+    observable = basis.mT @ (basis @ delta)
+    null = delta - observable
+    def energy(v):
+        return float(v.square().sum())
+    return {
+        "total_norm": float(torch.linalg.vector_norm(delta)),
+        "observable_norm": float(torch.linalg.vector_norm(observable)),
+        "numerical_nullspace_norm": float(torch.linalg.vector_norm(null)),
+        "observable_energy": energy(observable), "numerical_nullspace_energy": energy(null),
+        "observable_linearized_residual_norm": float(torch.linalg.vector_norm(matrix @ observable)),
+        "null_linearized_residual_norm": float(torch.linalg.vector_norm(matrix @ null)),
+        "reconstruction_error_norm": float(torch.linalg.vector_norm(observable + null - delta)),
+        "orthogonality_error": float(torch.dot(observable, null)),
+        "groups": {name: {"observable_energy": energy(observable[indices]),
+                          "numerical_nullspace_energy": energy(null[indices])}
+                   for name, indices in groups.items()},
+    }
+
+
+def native_spectrum(matrix, rows, *, reference=None, groups=None, delta=None, operations=None):
+    """Describe a native-coordinate factor with the spectrum of the original rows."""
+    if matrix.ndim != 2 or matrix.dtype != torch.float64 or not 0 < matrix.shape[1] or rows < len(matrix):
+        raise ValueError("Native spectra require an FP64 factor and its original residual row count")
+    width = matrix.shape[1]
+    groups = {} if groups is None else groups
+    if delta is not None and (delta.shape != (width,) or delta.dtype != matrix.dtype or delta.device != matrix.device):
+        raise ValueError("Recovery error must use the spectrum's native coordinates and device")
+    with measure_operation(operations, "observability_svd"):
+        _, values, right = _native_svd(matrix, full_matrices=len(matrix) < width)
+    lead = float(values[0]) if values.numel() else 0.0
+    scale = lead if reference is None else reference
+    eps_relative = max(rows, width) * torch.finfo(matrix.dtype).eps
+    thresholds = {str(rtol): rtol for rtol in RELATIVE_THRESHOLDS} | {"machine": eps_relative}
+    rank_records = {}
+    column_norm = torch.linalg.vector_norm(matrix, dim=0)
+    for name, relative in thresholds.items():
+        absolute = relative * scale
+        rank = int((values > absolute).sum())
+        observables = right[:rank]
+        null = right[rank:]
+        condition = float(values[0] / values[rank - 1]) if rank else None
+        record = {"rank": rank, "nullity": width - rank, "absolute_cutoff": absolute,
+                  "relative_cutoff": relative, "effective_condition_number": condition,
+                  "full_space_condition_number": condition if rank == width else None,
+                  "full_space_condition_status": "finite" if rank == width else "rank_deficient",
+                  "weak_nonzero_columns": torch.nonzero((column_norm <= absolute) & (column_norm > 0))[..., 0].tolist(),
+                  "numerical_nullspace_overlap": null.square().sum(0).tolist()}
+        if delta is not None:
+            with measure_operation(operations, "error_decomposition"):
+                record["error_decomposition"] = _decompose_error(matrix, right, rank, delta, groups)
+        rank_records[name] = record
+    singular = values.tolist() + [0.0] * (width - values.numel())
+    group_records = {}
+    for name, indices in groups.items():
+        if not len(indices):
+            group_records[name] = None
+            continue
+        block = matrix[:, indices]
+        options = {"driver": "gesvd"} if block.device.type == "cuda" else {}
+        singular_group = torch.linalg.svdvals(block, **options)
+        group_records[name] = {
+            "column_l2": column_norm[indices].tolist(), "frobenius_l2": float(torch.linalg.vector_norm(column_norm[indices])),
+            "singular_values": singular_group.tolist() + [0.0] * (len(indices) - len(singular_group)),
+            "ranks_holding_other_groups_fixed": {key: int((singular_group > value["absolute_cutoff"]).sum())
+                                                  for key, value in rank_records.items()},
+        }
+    reference_rank = rank_records["1e-08"]["rank"]
+    null = right[reference_rank:]
+    cross_group = {}
+    with measure_operation(operations, "cross_group_coupling"):
+        for (name_a, a), (name_b, b) in combinations(groups.items(), 2):
+            if len(a) and len(b):
+                coupling = torch.linalg.vector_norm(null[:, a].mT @ null[:, b])
+                cross_group[f"{name_a}/{name_b}"] = float(coupling)
+    return {
+        "matrix_dimensions": [rows, width], "compressed_dimensions": list(matrix.shape),
+        "singular_values": singular, "reference_scale": scale,
+        "relative_singular_values": [v / scale for v in singular] if scale else None,
+        "column_l2": column_norm.tolist(), "zero_columns": torch.nonzero(column_norm == 0)[..., 0].tolist(),
+        "groups": group_records,
+        "cross_group_nullspace_coupling_at_1e-08": cross_group, "thresholds": rank_records,
+    }, right
+
+
+def _project_out(target, nuisance, operations):
+    if not nuisance.shape[1]:
+        return target, 0
+    with measure_operation(operations, "nuisance_decomposition"):
+        basis = _nuisance_basis(nuisance, NUISANCE_RTOL, _native_svd, 0)
+        return target - basis @ (basis.mT @ target), basis.shape[1]
+
+
+def _scope_groups(native_names, selected, regions):
+    chosen = {name: i for i, name in enumerate(selected)}
+    return {group: [chosen[native_names[k]] for k in members if native_names[k] in chosen]
+            for group, members in regions.items()}
+
+
+def _tensor_snapshot(model, value):
+    return TensorState(*(model.tensor(getattr(value, name)) for name in ARRAY_FIELDS),
+                       tuple(copy_camera(camera, device=model.reference.device) for camera in value.cameras))
+
+
+def _residual_change(data, parameters, layout, base, position, change):
+    norms = []
+    for i in range(len(data)):
+        start = torch.cat((position.identity, position.local[i]))
+        end = start + torch.cat((change.identity, change.local[i]))
+        a = observation_residual(data, parameters, layout, base, position, i, start)
+        b = observation_residual(data, parameters, layout, base, position, i, end)
+        norms.append(float(torch.linalg.vector_norm(b - a)))
+    return math.hypot(*norms)
+
+
+@torch.no_grad()
+def native_observability(model, observations, fit, *, at, scope, correspondences=None, truth=None,
+                         hypothetical=False, joint_parameter_limit=2000, perturbation=None,
+                         operations=None, progress=None):
+    """Use the production weighted residual and exact Jacobian at an explicit state.
+
+    Identity-local scope compresses fixed and nuisance-eliminated identity rows
+    as they arrive, and describes each view's local coordinates. Joint scope
+    allocates the complete row-compressed matrix within the explicit limit.
+    Truth must be expressed in the fitting camera chart for recovery analysis.
+    """
+    if (model.reference.dtype != torch.float64 or not fit.config.lm.fp64_square_root
+            or torch.is_inference_mode_enabled()):
+        raise ValueError("Native observability requires FP64 square-root fitting and enabled autograd")
+    if at not in ("initial", "final", "truth") or scope not in ("identity-local", "joint"):
+        raise ValueError("Select an explicit analysis state and scope")
+    if type(joint_parameter_limit) is not int or joint_parameter_limit < 1:
+        raise ValueError("Joint parameter limit must be positive")
+    if perturbation is not None and (scope != "joint" or finite_number(perturbation, "Perturbation") <= 0):
+        raise ValueError("Finite perturbations require joint scope and a positive magnitude")
+    with torch.autocast(model.reference.device.type, enabled=False):
+        return _native_observability(model, observations, fit, at, scope, correspondences, truth, hypothetical,
+                                     joint_parameter_limit, perturbation, operations, progress)
+
+
+def _native_observability(model, observations, fit, at, scope, correspondences, truth, hypothetical,
+                          joint_parameter_limit, perturbation, operations, progress):
+    from .schur import BlockVector
+
+    config = fit.config
+    validate_model(model)
+    data = prepare_observations(observations, model.reference, config, model=model, correspondences=correspondences)
+    selected = resolve_selection(model, config)
+    anchor = _state(model, data, config, selected, None, fit, "initial")
+    if at == "truth":
+        if truth is None:
+            raise ValueError("Truth-state observability requires independent synthetic truth")
+        state = _tensor_snapshot(model, truth)
+    else:
+        state = _state(model, data, config, selected, None, fit, at)
+    actual_groups = {group for stage in fit.stages if stage.status != "skipped" for group in stage.active_groups}
+    if hypothetical:
+        config = replace(config, train_identity=("all",), fixed_identity=(),
+                         train_expression=("all",), fixed_expression=())
+        selected = resolve_selection(model, config)
+        actual_groups.update(("identity", "expression"))
+    geometry = None if data.surface is None else data.surface.sparse_geometry(model)
+    parameters = FittingParameters(model, data, replace(state, cameras=anchor.cameras), selected, config, geometry=geometry)
+    layout = StageCoordinates.from_parameters(parameters, actual_groups)
+    base = parameters.encode(state)
+    position = layout.pack(base, model.reference, len(data))
+    width = len(selected.identity) if layout.identity else 0
+    shared, local = position.identity.numel(), position.local.shape[1]
+    dimensions = shared + len(data) * local
+    if not dimensions:
+        raise ValueError("No active or hypothetical coordinates at this state")
+    if scope == "joint" and dimensions > joint_parameter_limit:
+        raise ValueError(f"Joint spectrum has {dimensions} columns, above configured limit {joint_parameter_limit}")
+
+    delta = None
+    if truth is not None and fit.final is not None:
+        left = layout.pack(parameters.encode(_tensor_snapshot(model, fit.final)), model.reference, len(data))
+        right = layout.pack(parameters.encode(_tensor_snapshot(model, truth)), model.reference, len(data))
+        delta = BlockVector(left.identity - right.identity, left.local - right.local)
+    identity_groups = _scope_groups(model.head.identity_names, selected.identity,
+                                    gnm_utils.identity_regions_indices(model.head)) if width else {}
+    local_columns = defaultdict(list)
+    for name, columns in layout.columns():
+        local_columns[PARAMETER_GROUPS[name]].extend(range(columns.start, columns.stop))
+    expression = local_columns["expression"]
+    pose = local_columns["pose"]
+    camera = local_columns["camera"]
+    expression_groups = _scope_groups(model.head.expression_names, selected.expression,
+                                      gnm_utils.expression_regions_indices(model.head)) if expression else {}
+    cases = {"fixed_nuisance": [], "after_expression": expression, "after_pose": pose,
+             "after_camera": camera, "after_all_nuisance": list(range(local))}
+    factors = {name: model.reference.new_empty((0, shared)) for name in cases}
+    nuisance_ranks = {name: [] for name in cases}
+    joint_factors, local_records, expression_factors = [], [], []
+    rows = 0
+    for index, jacobian in enumerate(_observation_jacobians(data, parameters, layout, base, position, operations)):
+        nrows = len(jacobian)
+        rows += nrows
+        if nrows > jacobian.shape[1]:
+            with measure_operation(operations, "observability_row_compression"):
+                jacobian = torch.linalg.qr(jacobian, mode="r").R
+        jid, jlocal = jacobian[:, :shared], jacobian[:, shared:]
+        if width:
+            for name, nuisance in cases.items():
+                block, rank = _project_out(jid, jlocal[:, nuisance], operations)
+                with measure_operation(operations, "observability_row_compression"):
+                    factors[name] = _compress(factors[name], block)
+                nuisance_ranks[name].append(rank)
+        record = {"observation_id": data.ids[index], "rows": nrows}
+        for name, indices in local_columns.items():
+            if not indices:
+                continue
+            groups = expression_groups if name == "expression" else {}
+            error = None if delta is None else delta.local[index, indices]
+            record[name] = native_spectrum(jlocal[:, indices], nrows, groups=groups, delta=error, operations=operations)[0]
+        if expression:
+            target = torch.cat((jlocal[:, expression], jid[:, width:]), dim=1)
+            block, rank = _project_out(target, jlocal[:, pose + camera], operations)
+            record["pose_camera_nuisance_rank"] = rank
+            record["pose_camera_nuisance_dimensions"] = len(pose + camera) + int(layout.shared_focal)
+            if layout.shared_focal:
+                compressed = torch.linalg.qr(block, mode="r").R
+                expression_factors.append((compressed, float(compressed[:, -1].square().sum())))
+            else:
+                expr_error = None if delta is None else delta.local[index, expression]
+                record["expression_after_pose_camera"] = native_spectrum(
+                    block, nrows, reference=record["expression"]["reference_scale"],
+                    groups=expression_groups, delta=expr_error, operations=operations)[0]
+        local_records.append(record)
+        if scope == "joint":
+            joint_factors.append(jacobian)
+        if progress is not None:
+            progress(index + 1, len(data), data.ids[index])
+
+    identity_records = {}
+    if width:
+        reference = None
+        for name, factor in factors.items():
+            target = factor[:, :width]
+            eliminate_shared = layout.shared_focal and name in ("after_camera", "after_all_nuisance")
+            shared_rank = 0
+            if eliminate_shared:
+                target, shared_rank = _project_out(target, factor[:, width:], operations)
+            metric, _ = native_spectrum(target, rows, reference=reference, groups=identity_groups,
+                                        delta=None if delta is None else delta.identity[:width], operations=operations)
+            if reference is None:
+                reference = metric["reference_scale"]
+            identity_records[name] = metric | {
+                "local_nuisance_ranks": nuisance_ranks[name], "local_nuisance_dimensions": len(cases[name]),
+                "shared_nuisance_rank": shared_rank, "shared_nuisance_dimensions": int(eliminate_shared),
+            }
+    if expression_factors:
+        for index, (factor, _) in enumerate(expression_factors):
+            # Retain other observations' shared focal information as one orthogonal row.
+            other_energy = sum(item[1] for j, item in enumerate(expression_factors) if j != index)
+            padding = torch.cat((factor.new_zeros(len(expression)), factor.new_tensor([math.sqrt(other_energy)])))
+            combined = torch.cat((factor, padding[None]), dim=0) if len(data) > 1 else factor
+            target, rank = _project_out(combined[:, :-1], combined[:, -1:], operations)
+            record = local_records[index]
+            record["shared_camera_nuisance_rank"] = rank
+            record["expression_after_pose_camera"] = native_spectrum(
+                target, rows, reference=record["expression"]["reference_scale"], groups=expression_groups,
+                delta=None if delta is None else delta.local[index, expression], operations=operations)[0]
+
+    result = {
+        "state": at, "scope": scope, "coordinate_scope": "hypothetical" if hypothetical else "optimized",
+        "threshold_definition": "strictly greater than relative cutoff times reference singular value",
+        "nuisance_relative_cutoff": NUISANCE_RTOL, "row_scaling": "weighted objective, no column equilibration",
+        "residual_rows": rows, "parameter_count": dimensions, "identity_names": list(selected.identity) if width else [],
+        "expression_names": list(selected.expression) if expression else [], "joint_names": list(selected.joints),
+        "shared_focal": layout.shared_focal, "local_projection_coordinate_widths": dict(zip(layout.names, layout.widths, strict=True)),
+        "identity": identity_records, "observations": local_records, "joint": None,
+    }
+    if scope == "joint":
+        lengths = [len(block) for block in joint_factors]
+        joined = model.reference.new_zeros((sum(lengths), dimensions))
+        first = 0
+        joint_groups = dict(identity_groups)
+        for i, (block, length) in enumerate(zip(joint_factors, lengths, strict=True)):
+            offset = shared + i * local
+            joined[first:first + length, :shared] = block[:, :shared]
+            joined[first:first + length, offset:offset + local] = block[:, shared:]
+            for name, indices in local_columns.items():
+                joint_groups[f"{data.ids[i]}:{name}"] = [offset + j for j in indices]
+            first += length
+        if layout.shared_focal:
+            joint_groups["shared_focal"] = [width]
+        flat = None if delta is None else torch.cat((delta.identity, delta.local.flatten()))
+        joint, right = native_spectrum(joined, rows, groups=joint_groups, delta=flat, operations=operations)
+        result["joint"] = joint
+        expr_columns = [shared + i * local + j for i in range(len(data)) for j in expression]
+        identity_expression = [*range(width), *expr_columns]
+        keep = set(identity_expression)
+        if identity_expression:
+            nuisance = [i for i in range(dimensions) if i not in keep]
+            target, rank = _project_out(joined[:, identity_expression], joined[:, nuisance], operations)
+            result["joint_identity_expression_after_pose_camera"] = native_spectrum(
+                target, rows, delta=None if flat is None else flat[identity_expression], operations=operations)[0] | {
+                    "nuisance_rank": rank, "nuisance_dimensions": len(nuisance),
+                }
+        if delta is not None and at == "truth":
+            result["nonlinear_data_residual_change"] = _residual_change(data, parameters, layout, base, position, delta)
+        if perturbation is not None:
+            rank = joint["thresholds"]["1e-08"]["rank"]
+            probes = {}
+            for name, index in (("weakest_observable", rank - 1), ("numerical_null", rank)):
+                if (name == "weakest_observable" and rank == 0) or index >= dimensions:
+                    probes[name] = None
+                    continue
+                vector = perturbation * right[index]
+                change = BlockVector(vector[:shared], vector[shared:].reshape_as(position.local))
+                probes[name] = {
+                    "size_native_l2": perturbation, "linearized_residual_norm": float(torch.linalg.vector_norm(joined @ vector)),
+                    "nonlinear_residual_norm": _residual_change(data, parameters, layout, base, position, change),
+                }
+            result["finite_perturbations"] = probes
+    return result

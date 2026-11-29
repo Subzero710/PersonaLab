@@ -410,7 +410,8 @@ class GNMPytorchTest(parameterized.TestCase):
     """Tests from_gnm factory method."""
     gnm, gnm_np = self._get_pytorch_and_numpy_gnms(version, variant)
 
-    new_gnm = gnm_pytorch.GNM.from_gnm(gnm)
+    # from_gnm reconstructs buffers from a NumPy data dictionary.
+    new_gnm = gnm_pytorch.GNM.from_gnm(gnm).to(device=self.device)
 
     self.assertEqual(new_gnm.version, gnm.version)
     self.assertEqual(new_gnm.variant, gnm.variant)

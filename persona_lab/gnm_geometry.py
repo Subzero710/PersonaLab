@@ -142,3 +142,41 @@ def extract_landmarks(
         rotations=rotations,
         translation=translation,
     )
+
+
+@torch.no_grad()
+def root_translation_probe(head, identity, expression, rotations, translation, delta, camera):
+    """Measure native displacement and the projection prediction from stored skin weights."""
+    from .camera import compensate_world_translation, project
+    from .coordinates import gnm_to_frontal_axes
+
+    _require_head(head)
+    if any(t.dtype != torch.float64 for t in (identity, expression, rotations, translation,
+                                              delta, head.template_vertex_positions)):
+        raise ValueError("The root translation probe requires FP64 model, camera and native inputs")
+    if delta.shape != (3,) or translation.shape != (3,):
+        raise ValueError("The root translation probe expects one native pose and one translation delta")
+    mesh = head(identity, expression, rotations, translation)
+    shifted = head(identity, expression, rotations, translation + delta)
+    weight_sums = head.skinning_weights.sum(dim=0)
+    predicted = weight_sums[:, None] * delta
+    actual = shifted - mesh
+    projected = project(gnm_to_frontal_axes(mesh), camera)
+    compensated = compensate_world_translation(camera, gnm_to_frontal_axes(delta[None])[0])
+    pure = project(gnm_to_frontal_axes(mesh + delta), compensated) - projected
+    measured = project(gnm_to_frontal_axes(shifted), compensated) - projected
+    expected = project(gnm_to_frontal_axes(mesh + predicted), compensated) - projected
+    return {
+        "intended_displacement_m": delta,
+        "actual_displacement_m": actual,
+        "vertex_displacement_discrepancy_m": actual - delta,
+        "predicted_displacement_m": predicted,
+        "skin_weight_sums": weight_sums,
+        "camera_algebra_discrepancy_px": pure,
+        "native_compensated_discrepancy_px": measured,
+        "predicted_compensated_discrepancy_px": expected,
+        "buffer_dtypes": {name: str(getattr(head, name).dtype) for name in
+                          ("template_vertex_positions", "template_joint_positions", "skinning_weights",
+                           "vertex_identity_basis", "joint_identity_basis", "expression_basis",
+                           "pose_correctives_regressor")},
+    }

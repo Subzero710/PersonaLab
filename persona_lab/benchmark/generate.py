@@ -3,6 +3,7 @@
 import argparse
 from collections import defaultdict
 from collections.abc import Sequence
+from dataclasses import replace
 import math
 from pathlib import Path
 import platform
@@ -13,13 +14,15 @@ import torch
 from ..camera import PerspectiveCamera, WeakPerspectiveCamera
 from ..coordinates import ImageSize
 from ..correspondences import DFL_TO_GNM
-from ..fitting.parameters import resolve_identity_coefficients
+from ..fitting.parameters import FitInitialization, ObservationInitialization, resolve_identity_coefficients
+from ..gnm_geometry import extract_landmarks
+from ..observations import LandmarkObservation
 from .configuration import IDENTITY_SELECTIONS, STREAMS, VIEW_AXES, resolve_config, rng, torch_options
 from .dataset import (
     SubjectGroundTruth, camera_to_record, observation_id, subject_id, write_dataset,
 )
 from .model import in_frame, load_benchmark_model, project_dfl
-from .noise import perturb
+from .noise import perturb, perturb_regions
 from .storage import read_json
 
 
@@ -259,6 +262,149 @@ def generate_dataset(destination, config, *, model_file=None, correspondences=DF
             else {"focal_per_short_edge_schedule": config.perspective_focal_factors}
         ) | provenance,
     )
+
+
+VIEWPOINTS = {
+    "frontal": (0.,), "wide": (0., -55., 55., -70., 70.),
+    "asymmetric": (0., -19., 42., 66., 23.), "profile": (-80., 80.),
+    "repeated": (0.,),
+}
+
+
+@torch.no_grad()
+def native_subject(model, seed, count, *, parent_count=None, viewpoint="standard",
+                   camera_model="perspective", shared_focal=False, joints=("head",), expression_protocol="native"):
+    """Use the established full-native numerical probe, with explicit nested views."""
+    from ..dense_reference import oracle_state
+
+    parent = count if parent_count is None else parent_count
+    if type(count) is not int or not 1 <= count <= parent:
+        raise ValueError("Native fitting views must form a nonempty prefix of the parent subject")
+    if viewpoint not in {"standard", *VIEWPOINTS} or camera_model not in ("weak-perspective", "perspective"):
+        raise ValueError("Unknown native benchmark viewpoint or camera model")
+    if expression_protocol not in ("native", "neutral", "repeated"):
+        raise ValueError("Select a native benchmark expression protocol")
+    if shared_focal and camera_model != "perspective":
+        raise ValueError("A shared focal coordinate requires perspective cameras")
+    if not set(joints) <= set(model.head.joint_names):
+        raise ValueError("Synthetic articulations must be native joint names")
+    state = oracle_state(model, seed, parent)
+    rotations = torch.zeros_like(state.rotations[:count])
+    expressions = state.expressions[:count]
+    for name in joints:
+        index = tuple(model.head.joint_names).index(name)
+        rotations[:, index] = state.rotations[:count, index]
+    if viewpoint != "standard":
+        if "head" not in joints:
+            raise ValueError("Explicit viewpoint schedules require the head joint")
+        head_index = tuple(model.head.joint_names).index("head")
+        rotations[:, head_index] = 0
+        rotations[:, head_index, 1] = model.tensor(np.deg2rad(np.resize(VIEWPOINTS[viewpoint], count)))
+    if expression_protocol == "neutral":
+        expressions = torch.zeros_like(expressions)
+    elif expression_protocol == "repeated":
+        expressions = expressions[0].expand_as(expressions).clone()
+    cameras = state.cameras[:count]
+    if viewpoint == "repeated":
+        cameras = cameras[:1] * count
+        rotations = rotations[:1].expand_as(rotations).clone()
+    if shared_focal:
+        cameras = tuple(replace(camera, focal_length=cameras[0].focal_length) for camera in cameras)
+    if camera_model == "weak-perspective":
+        cameras = tuple(WeakPerspectiveCamera(c.image_size, c.rotation,
+            c.principal_point + c.focal_length * c.translation[:2] / c.translation[2],
+            c.focal_length[0] / c.translation[2]) for c in cameras)
+    return replace(state, expressions=expressions, rotations=rotations,
+                   translations=state.translations[:count], cameras=cameras)
+
+
+@torch.no_grad()
+def native_observations(model, definition, seed, truth, *, known_cameras, visibility, id_prefix):
+    """Project independent full-mesh truth through the chosen observation representation."""
+    from ..dense_reference import oracle_observations
+
+    if definition is not None:
+        return oracle_observations(model, definition, seed, truth, known_cameras=known_cameras,
+                                   visibility=visibility, id_prefix=id_prefix, complete_raster=True)
+    if visibility != "oracle":
+        raise ValueError("Native DFL68 control requires the complete oracle protocol")
+    observations = []
+    for i, camera in enumerate(truth.cameras):
+        _, landmarks = extract_landmarks(model.head, identity=truth.identity, expression=truth.expressions[i],
+                                         rotations=truth.rotations[i], translation=truth.translations[i])
+        targets = project_dfl(landmarks, camera, DFL_TO_GNM)
+        valid = in_frame(targets, camera.image_size, DFL_TO_GNM.supported_mask(device=targets.device))
+        if not bool(valid.all()):
+            raise ValueError(f"DFL68 target outside the raster at seed {seed}, view {i}")
+        observations.append(LandmarkObservation(observation_id=f"{id_prefix}:{seed}:{i:04d}",
+                            image_size=camera.image_size, landmarks=targets, validity=valid,
+                            known_camera=camera if known_cameras else None))
+    return tuple(observations)
+
+
+def corrupt_native_observations(model, observations, noise, *, seed, subject,
+                                bias_by_region=None, weights_by_region=None):
+    """Apply explicit weights/corruptions without modifying the noiseless reference."""
+    output = []
+    for index, obs in enumerate(observations):
+        regions = ([point.region for point in obs.schema.points] if hasattr(obs, "schema")
+                   else [entry.region.value for entry in obs.correspondences.entries])
+        eligible = obs.validity if hasattr(obs, "schema") else obs.fitting_mask()
+        affected = (set(noise.occlude) | set(weights_by_region or {}) | set(bias_by_region or {})) - set(regions)
+        if affected:
+            raise ValueError(f"Unknown native benchmark regions: {sorted(affected)}")
+        corrupted = perturb_regions(obs.landmarks.cpu().numpy(), eligible.cpu().numpy(), regions, noise,
+                                    seed=seed, subject=subject, observation=index, bias_by_region=bias_by_region)
+        weights = model.tensor([(weights_by_region or {}).get(region, 1.) for region in regions])
+        validity = torch.as_tensor(corrupted["validity"], device=model.reference.device)
+        output.append(replace(obs, landmarks=model.tensor(corrupted["observed"]), validity=validity, weights=weights))
+    return tuple(output)
+
+
+def native_initialization(model, case, observations, truth, frozen=None):
+    if case.variables == "identity":
+        if case.initialization_seeds:
+            raise ValueError("The known-nuisance control fixes expressions and pose at truth")
+        return observations, FitInitialization(observations={
+            obs.observation_id: ObservationInitialization(expression=truth.expressions[i],
+                rotations=truth.rotations[i], translation=truth.translations[i])
+            for i, obs in enumerate(observations)
+        })
+    seeds = {key: np.random.default_rng(value) for key, value in case.initialization_seeds.items()}
+    if frozen is not None and "identity" in seeds:
+        raise ValueError("Held-out fitting requires an exactly frozen training identity")
+    if case.camera.startswith("known") and "camera" in seeds:
+        raise ValueError("Known-camera controls cannot replace cameras using an initialization seed")
+    head = model.head
+    ref = model.reference
+    initial = {}
+    selected = [list(head.joint_names).index(name) for name in case.joints]
+    prepared = []
+    for observation in observations:
+        expression = model.tensor(seeds["expression"].normal(0, .05, head.expression_dim)) if "expression" in seeds else None
+        pose = None
+        if "pose" in seeds:
+            pose = ref.new_zeros((head.num_joints, 3))
+            pose[selected] = model.tensor(seeds["pose"].normal(0, .03, (len(selected), 3)))
+        if "camera" in seeds:
+            camera_rng = seeds["camera"]
+            size = observation.image_size
+            edge = min(size.width, size.height)
+            center = ref.new_tensor(((size.width - 1) / 2, (size.height - 1) / 2))
+            zero = ref.new_zeros(3)
+            if case.camera.endswith("weak-perspective"):
+                start = WeakPerspectiveCamera(size, zero, center + model.tensor(camera_rng.normal(0, 5, 2)),
+                                              ref.new_tensor(edge * np.exp(camera_rng.normal(0, .05))))
+            else:
+                xyz = np.array([0., .22, 1.4]) + camera_rng.normal(0, .02, 3)
+                start = PerspectiveCamera(size, zero, model.tensor(xyz), ref.new_full((2,), 1.5 * edge), center)
+            observation = replace(observation, camera_initialization=start)
+        initial[observation.observation_id] = ObservationInitialization(expression=expression, rotations=pose)
+        prepared.append(observation)
+    identity = frozen
+    if "identity" in seeds:
+        identity = model.tensor(seeds["identity"].normal(0, .05, head.identity_dim))
+    return tuple(prepared), FitInitialization(identity=identity, observations=initial)
 
 
 def main(argv: Sequence[str] | None = None):

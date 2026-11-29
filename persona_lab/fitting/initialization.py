@@ -5,6 +5,7 @@ from dataclasses import dataclass, replace
 from itertools import product
 import math
 
+import numpy as np
 from scipy.spatial.transform import Rotation
 import torch
 
@@ -12,7 +13,7 @@ from ..camera import PerspectiveCamera, WeakPerspectiveCamera, project, world_to
 from ..coordinates import gnm_to_frontal_axes
 from ..gnm_geometry import extract_landmarks
 from .parameters import (
-    FitInitialization, ObservationInitialization, TensorState, native_tensor, observation_camera,
+    FitInitialization, ObservationInitialization, TensorState, native_tensor, observation_camera, resolve_selection,
 )
 
 
@@ -162,10 +163,11 @@ def initialize(model, data, config, initial, *, geometry=None):
         expression = native_tensor(item.expression, (head.expression_dim,), ref, f"{label} expression")
         pose = native_tensor(item.rotations, (head.num_joints, 3), ref, f"{label} rotations")
         translation = native_tensor(item.translation, (3,), ref, f"{label} translation")
-        if (expression.abs() > config.expression_limit).any():
+        if config.expression_limit is not None and (expression.abs() > config.expression_limit).any():
             raise ValueError(f"{label} expression exceeds the configured operating range")
 
-        grid = config.train_head and config.pose_initializer == "grid" and item.rotations is None
+        train_head = config.train_head if config.train_joints is None else "head" in config.train_joints
+        grid = train_head and config.pose_initializer == "grid" and item.rotations is None
         strategy = "explicit" if item.rotations is not None else ("grid" if grid else "neutral")
         if item is base and default_candidates is not None:
             candidates = default_candidates
@@ -187,3 +189,31 @@ def initialize(model, data, config, initial, *, geometry=None):
     state = TensorState(identity, torch.stack(expressions), torch.stack(rotations),
                         torch.stack(translations), tuple(cameras))
     return state, tuple(choices)
+
+
+
+def seeded_native_initialization(model, observations, config, seed):
+    """Start only selected native coordinates from independently seeded perturbations."""
+    if type(seed) is not int or not 0 <= seed < 2**64:
+        raise ValueError("Initialization seeds must fit uint64")
+    identity_rng, expression_rng, pose_rng = map(np.random.default_rng, np.random.SeedSequence(seed).spawn(3))
+    selection = resolve_selection(model, config)
+    head, ref = model.head, model.reference
+    def indices(names, selected):
+        return [tuple(names).index(name) for name in selected]
+
+    picked_id = indices(head.identity_names, selection.identity)
+    picked_expression = indices(head.expression_names, selection.expression)
+    picked_pose = indices(head.joint_names, selection.joints)
+    identity = ref.new_zeros(head.identity_dim)
+    identity[picked_id] = model.tensor(identity_rng.normal(0, .05, len(picked_id)))
+    by_observation = {}
+    for obs in observations:
+        expression = ref.new_zeros(head.expression_dim)
+        expression[picked_expression] = model.tensor(expression_rng.normal(0, .05, len(picked_expression)))
+        pose = None
+        if picked_pose:
+            pose = ref.new_zeros((head.num_joints, 3))
+            pose[picked_pose] = model.tensor(pose_rng.normal(0, .03, (len(picked_pose), 3)))
+        by_observation[obs.observation_id] = ObservationInitialization(expression=expression, rotations=pose)
+    return FitInitialization(identity=identity, observations=by_observation)

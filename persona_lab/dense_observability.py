@@ -18,6 +18,7 @@ from .camera import project
 from .coordinates import gnm_to_frontal_axes
 from .correspondences import DFL_TO_GNM
 from .dense_reference import OracleState, oracle_definition, oracle_state
+from .fitting.jacobian_columns import independent_column_jacobian
 from .fitting.monitoring import peak_rss_bytes
 from .fitting.observability import _compress, _remove_nuisance, _spectrum
 from .fitting.parameters import FittingParameters
@@ -58,20 +59,8 @@ def projection_jacobian(protocol, geometry, column_batch):
         raise ValueError("Jacobian column batch size must be positive")
     values = protocol.parameters().requires_grad_()
     pixels = protocol.project(geometry, values)
-    # J^T probe is linear in the observation-space probe. Its derivative
-    # with respect to that probe yields Jacobian columns without differencing.
-    probe = torch.zeros_like(pixels, requires_grad=True)
-    pulled_back, = torch.autograd.grad(pixels, values, grad_outputs=probe, create_graph=True)
-    jacobian = pixels.new_empty((*pixels.shape, values.numel()))
-    for start in range(0, values.numel(), column_batch):
-        end = min(start + column_batch, values.numel())
-        directions = values.new_zeros((end - start, values.numel()))
-        directions[:, start:end].diagonal().fill_(1)
-        columns, = torch.autograd.grad(pulled_back, probe, grad_outputs=directions,
-                                       is_grads_batched=True, retain_graph=end < values.numel())
-        jacobian[..., start:end] = columns.movedim(0, -1)
-    if not torch.isfinite(jacobian).all():
-        raise ValueError("Native projection produced a nonfinite Jacobian")
+    jacobian = independent_column_jacobian(pixels.flatten(), values, column_batch)
+    jacobian = jacobian.reshape(*pixels.shape, values.numel())
     return pixels.detach(), jacobian
 
 
@@ -103,10 +92,10 @@ def _save_subspace(arrays, name, metric, right):
 
 def _compensation_probes(right, rank):
     row_space = right[:rank]
-    projector = torch.eye(right.shape[1], device=right.device, dtype=right.dtype) - row_space.T @ row_space
-    scores = projector.diagonal()
+    scores = 1 - row_space.square().sum(dim=0)
     slots = torch.topk(scores, min(3, right.shape[1] - rank)).indices
-    probes = projector[:, slots]
+    probes = -(row_space.mT @ row_space[:, slots])
+    probes[slots, torch.arange(len(slots), device=right.device)] += 1
     return slots, probes / torch.linalg.vector_norm(probes, dim=0)
 
 

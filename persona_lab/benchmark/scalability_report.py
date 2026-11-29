@@ -490,3 +490,49 @@ def main(argv=None):
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+
+def native_recovery_report(directory):
+    """Report persisted fits and stages without starting numerical work."""
+    directory = Path(directory)
+    plan = read_json(directory / "plan.json")
+    if plan.get("format") != "personalab-native-fitting-study-v1":
+        raise ValueError("The directory does not contain a native fitting study plan")
+    attempts = [read_json(path) | {"attempt": path.parent.name}
+                for path in sorted((directory / "attempts").glob("*/manifest.json"))]
+    timing = defaultdict(list)
+    warmups = defaultdict(list)
+    fits = {}
+    for attempt in attempts:
+        for row in attempt["cases"]:
+            status = row["stages"]["fit"]
+            if status["status"] != "completed":
+                continue
+            identifier = status["id"]
+            if identifier in fits:
+                continue
+            result = read_json(directory / "fits" / identifier / "result.json")
+            performance = read_json(directory / "fits" / identifier / "performance.json")
+            fits[identifier] = {"status": result["status"], "reason": result["reason"],
+                "objective": result["optimization"], "reprojection": result["final_reprojection"],
+                "performance": performance}
+            options = row["configuration"]
+            if options["repetition"] is not None:
+                key = f'{options["representation"]}/{options["jacobian"]}/{options["differentiation_batch"]}'
+                measurement = {**performance["seconds"],
+                               "peak_allocated_bytes": performance["memory"]["cuda_peak_allocated_bytes"],
+                               "peak_reserved_bytes": performance["memory"]["cuda_peak_reserved_bytes"]}
+                (warmups if options["warmup"] else timing)[key].append(measurement)
+    aggregates = {}
+    for key, repeats in timing.items():
+        fields = set().union(*(repeat.keys() for repeat in repeats))
+        statistics = {}
+        for field in sorted(fields):
+            measured = [row[field] for row in repeats if row.get(field) is not None]
+            statistics[field] = {"count": len(measured), "minimum": min(measured), "maximum": max(measured),
+                "median": median(measured), "standard_deviation": float(np.std(measured))} if measured else None
+        aggregates[key] = {"independent_repeats": len(repeats), "measurements": statistics,
+                           "warmups": warmups[key]}
+    return {"format": plan["format"], "plan": plan, "attempts": attempts,
+            "fits": fits, "performance": aggregates}

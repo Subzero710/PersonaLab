@@ -107,6 +107,7 @@ class LevenbergMarquardtConfig:
     # None retains historical reverse-mode residual rows. Explicit positive value
     # selects reverse-over-reverse AD columns for native FP64 square-root LM.
     jacobian_columns: int | None = None
+    row_compression: bool = False
 
     @property
     def uses_square_root(self):
@@ -125,6 +126,8 @@ class LevenbergMarquardtConfig:
             _integer(self.jacobian_columns, "Jacobian column batch", 1)
             if not self.fp64_square_root:
                 raise ValueError("Jacobian columns require explicit native FP64 square-root LM")
+        if type(self.row_compression) is not bool or (self.row_compression and not self.fp64_square_root):
+            raise ValueError("QR row compression requires explicit native FP64 square-root LM")
         for name in ("max_trials", "jacobian_rows"):
             _integer(getattr(self, name), name, 1)
         for name in (
@@ -160,7 +163,7 @@ class FitConfig:
     train_head: bool = True
     train_root: bool = False
     landmark_subset: tuple[int, ...] | None = None
-    expression_limit: float = 3.0
+    expression_limit: float | None = 3.0
     identity_weight: float = 1e-6
     expression_weight: float = 2e-5
     pose_weight: float = 0.0
@@ -179,6 +182,11 @@ class FitConfig:
     lm: LevenbergMarquardtConfig = field(default_factory=LevenbergMarquardtConfig)
     focal_mode: str = "fixed"
     initial_focal_factor: float | None = None
+    # None preserves the legacy train_head selector. An explicit tuple controls all joints.
+    train_joints: tuple[str, ...] | None = None
+    retain_failed_state: bool = False
+    identity_region_weights: tuple[tuple[str, float], ...] = ()
+    expression_region_weights: tuple[tuple[str, float], ...] = ()
 
     def __post_init__(self):
         if self.solver not in SOLVERS or not isinstance(self.lm, LevenbergMarquardtConfig):
@@ -188,7 +196,7 @@ class FitConfig:
         if self.lm.fp32_forward == "compensated" and (
                 (self.camera_mode, self.camera_model, self.focal_mode, self.solver) !=
                 ("estimated", "perspective", "per-observation", "levenberg-marquardt")
-                or self.train_root or not self.train_head
+                or self.train_root or not self.train_head or self.train_joints is not None
                 or any(getattr(self, f"{g}_weight") != 0 for g in GROUPS)):
             raise ValueError("Compensated FP32 requires joint zero-prior estimated perspective fitting")
         if self.camera_mode not in ("known", "estimated"):
@@ -213,12 +221,25 @@ class FitConfig:
             object.__setattr__(self, "initial_focal_factor", factor)
         if self.pose_initializer not in ("grid", "neutral"):
             raise ValueError("Pose initializer must be grid or neutral")
-        for name in ("train_head", "train_root"):
+        for name in ("train_head", "train_root", "retain_failed_state"):
             if type(getattr(self, name)) is not bool:
                 raise ValueError(f"{name} must be a boolean")
+        if self.train_joints is not None:
+            object.__setattr__(self, "train_joints", _names(self.train_joints, "train_joints"))
         if self.train_root and self.camera_mode != "known":
             raise ValueError("Trainable root translation requires fixed perspective cameras")
 
+        for kind in ("identity", "expression"):
+            field_name = f"{kind}_region_weights"
+            rows = getattr(self, field_name)
+            pairs = tuple(rows.items()) if isinstance(rows, Mapping) else _sequence(rows, field_name)
+            if any(not isinstance(pair, (list, tuple)) or len(pair) != 2 for pair in pairs):
+                raise ValueError(f"{field_name} requires native group and strength pairs")
+            _names([name for name, _ in pairs], field_name)
+            weights = tuple((name, finite_number(weight, field_name)) for name, weight in pairs)
+            if any(weight < 0 for _, weight in weights) or (weights and self.lm.arithmetic_dtype == "float32"):
+                raise ValueError("Region weighting requires nonnegative strengths and a non-FP32 LM protocol")
+            object.__setattr__(self, field_name, weights)
         for name in ("train_identity", "fixed_identity", "train_expression", "fixed_expression"):
             object.__setattr__(self, name, _names(getattr(self, name), name))
         if self.landmark_subset is not None:
@@ -241,9 +262,10 @@ class FitConfig:
                 continue
             if finite_number(value, name) < 0:
                 raise ValueError(f"{name} must be nonnegative")
-        for name in ("expression_limit", "perspective_focal_per_short_edge"):
-            if finite_number(getattr(self, name), name) <= 0:
-                raise ValueError(f"{name} must be positive")
+        if self.expression_limit is not None and finite_number(self.expression_limit, "expression_limit") <= 0:
+            raise ValueError("expression_limit must be positive or null for unbounded fitting")
+        if finite_number(self.perspective_focal_per_short_edge, "perspective_focal_per_short_edge") <= 0:
+            raise ValueError("perspective_focal_per_short_edge must be positive")
         if finite_number(self.divergence_factor, "Divergence factor") <= 1:
             raise ValueError("Divergence factor must be greater than one")
 
@@ -259,6 +281,16 @@ class FitConfig:
     def to_dict(self):
         """Keep the established fixed-focal configuration representation."""
         options = asdict(self)
+        if self.train_joints is None:
+            del options["train_joints"]
+        if not self.retain_failed_state:
+            del options["retain_failed_state"]
+        for kind in ("identity", "expression"):
+            field_name = f"{kind}_region_weights"
+            if not options[field_name]:
+                del options[field_name]
+        if not self.lm.row_compression:
+            del options["lm"]["row_compression"]
         if self.lm.jacobian_columns is None:
             del options["lm"]["jacobian_columns"]
         if self.lm.fp32_forward == "projection":

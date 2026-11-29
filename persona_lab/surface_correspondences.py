@@ -263,6 +263,23 @@ class BoundSurface:
         weights = torch.as_tensor(self.weights, device=vertices.device, dtype=vertices.dtype)
         return (vertices[..., indices, :] * weights[..., None]).sum(dim=-2)
 
+    def physical_anchors(self, vertices):
+        """Separate on-surface visibility anchors from stored measurement locations.
+
+        Verified vertex/triangle locations have an anchor. Decimal barycentric
+        weights are divided by their sum only to place the visibility query
+        on its verified triangle. The correspondence and residual stay exact
+        to the published weights. Multi-vertex proxies have no surface anchor.
+        """
+        slots = [i for i, slot in enumerate(self.slots)
+                 if self.definition.entries[slot].location.kind != "weighted_vertices"
+                 or len(self.definition.entries[slot].location.vertex_indices) <= 3]
+        indices = torch.as_tensor(self.indices[slots], device=vertices.device)
+        weights = torch.as_tensor(self.weights[slots], device=vertices.device, dtype=vertices.dtype)
+        weights = weights / weights.sum(dim=-1, keepdim=True)
+        anchors = (vertices[..., indices, :] * weights[..., None]).sum(dim=-2)
+        return tuple(self.slots[i] for i in slots), anchors
+
     def eligible(self, observation):
         mask = torch.zeros_like(observation.validity)
         if self.slots:

@@ -226,3 +226,31 @@ def test_projection_preserves_cpu_dtype_and_gradients_at_zero_rotation(dtype):
     assert output.dtype == dtype and output.device == points.device
     gradient = torch.autograd.grad(output.sum(), rotation)[0]
     torch.testing.assert_close(gradient, points.new_tensor([-6, 6, -2]), atol=1e-6, rtol=0)
+
+
+
+def test_exact_pinhole_scale_translation_and_focal_depth_sensitivity():
+    from persona_lab.camera import compensate_world_translation
+
+    size = ImageSize(800, 600)
+    points = torch.tensor([[.25, -.1, 1.4], [-.2, .15, 2.3], [.05, .20, 1.6]], dtype=torch.float64)
+    rotation = points.new_tensor([.15, -.10, .03])
+    translation = points.new_tensor([.03, .17, .64])
+    focal = points.new_tensor([800., 820.])
+    center = points.new_tensor([399.5, 299.5])
+    perspective = PerspectiveCamera(size, rotation, translation, focal, center)
+    weak = WeakPerspectiveCamera(size, rotation, center, points.new_tensor(300.))
+    displacement = points.new_tensor([.012, -.015, .019])
+    for camera in (perspective, weak):
+        torch.testing.assert_close(project(points + displacement, compensate_world_translation(camera, displacement)),
+                                   project(points, camera), rtol=0, atol=2e-8)
+    torch.testing.assert_close(project(1.2 * points, replace(perspective, translation=1.2 * translation)),
+                               project(points, perspective), rtol=0, atol=2e-8)
+    torch.testing.assert_close(project(1.2 * points, replace(weak, scale=weak.scale / 1.2)),
+                               project(points, weak), rtol=0, atol=2e-8)
+    xyz = world_to_camera(points, rotation, translation)
+    shifted = replace(perspective, focal_length=focal * 1.05,
+                      translation=translation + points.new_tensor([0., 0., .032]))
+    expected = (xyz[:, :2] / (xyz[:, 2:] + .032)) * focal * 1.05 + center
+    torch.testing.assert_close(project(points, shifted), expected, rtol=0, atol=2e-8)
+    assert float((project(points, shifted) - project(points, perspective)).abs().max()) > .1

@@ -73,22 +73,31 @@ def test_full_width_rank_deficient_qr(batch):
 
 def test_full_native_metrics_preserve_fixed_and_unobservable_errors():
     import numpy as np
-    from persona_lab.full_native_metrics import coefficient_metrics, vertex_metrics
+    from types import SimpleNamespace
+    from persona_lab.benchmark.metrics import native_coefficient_errors, native_vertex_errors, projection_summary
     names = tuple(f"p{i}" for i in range(253))
     truth = np.ones(253)
     predicted = truth.copy()
     predicted[-80:] = 0.
-    result = coefficient_metrics(predicted, truth, names, {"head": range(170), "teeth": range(173,253)}, names[:170])
-    assert result["overall"]["count"] == 253
-    assert result["overall"]["rmse"] == pytest.approx((80/253)**.5)
-    assert result["groups"]["teeth"]["rmse"] == 1.
+    result = native_coefficient_errors(predicted, truth, names, regions={"head": range(170), "teeth": range(173,253)},
+                                       trainable=names[:170])
+    assert result["global"]["coefficient_count"] == 253
+    assert result["global"]["rmse"] == pytest.approx((80/253)**.5)
+    assert result["teeth"]["rmse"] == 1.
     assert result["trainable"]["rmse"] == 0.
-    assert result["fixed"]["count"] == 83
-    assert result["signed_error_native_order"][-80:] == [-1.]*80
+    assert result["fixed"]["coefficient_count"] == 83
+    assert result["signed_errors_native_order"][-80:] == [-1.]*80
     x = np.zeros((17821,3))
     y = x.copy()
     y[:, 1] = 0.001
-    metrics = vertex_metrics(y, x, {"all": np.ones(17821, dtype=bool), "empty": np.zeros(17821, dtype=bool)})
-    assert metrics["full"]["vertices"] == 17821
+    model = SimpleNamespace(head=SimpleNamespace(num_vertices=17821, vertex_group_names=("all", "empty"),
+                                  vertex_groups=torch.stack((torch.ones(17821), torch.zeros(17821)))))
+    metrics = native_vertex_errors(model, y, x)
+    assert metrics["full"]["vertex_count"] == 17821
     assert metrics["full"]["rms_mm"] == pytest.approx(1.)
-    assert metrics["groups"]["empty"]["rms_mm"] is None
+    assert metrics["groups"]["empty"] is None
+    projection = projection_summary(y[:, :2], x[:, :2], np.ones(17821, dtype=bool))
+    assert projection["valid_count"] == 17821
+    assert projection["rms_px"] == pytest.approx(.001)
+    missing = projection_summary(y[:, :2], x[:, :2], np.zeros(17821, dtype=bool))
+    assert missing["rms_px"] is None

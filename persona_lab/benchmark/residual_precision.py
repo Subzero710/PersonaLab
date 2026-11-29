@@ -246,3 +246,68 @@ def _reference_fp64(model, dataset, subject, observations, fit):
             "truth_linearization": _probe(data, parameters, layout, point),
             "legacy_fp32_probes": {"status": "not_applicable", "reason": "Native FP64 protocol; no FP32 conversion"},
             "final_objective_recomputed_from_physical_snapshot": final_objective}
+
+
+
+@torch.no_grad()
+def native_linearization_equivalence(model, observations, fit, correspondences):
+    """Compare two explicit AD configurations at the same saved initial state."""
+    from ..fitting.levenberg_marquardt import _trial_step
+    from ..fitting.monitoring import FitMeasurements
+    from ..fitting.observability import _state
+    from ..fitting.square_root import compress_observation_rows
+
+    config = fit.config
+    if not config.lm.fp64_square_root:
+        raise ValueError("Native linearization equivalence requires FP64 square-root")
+    device = model.reference.device
+    data = prepare_observations(observations, model.reference, config, model=model,
+                                correspondences=correspondences)
+    if any(getattr(config, f"{group}_weight") != 0 for group in ("identity", "expression", "pose", "camera")):
+        raise ValueError("The linearization pilot compares the explicit zero-prior protocol")
+    if config.identity_region_weights or config.expression_region_weights:
+        raise ValueError("The linearization pilot requires the same zero-prior objective")
+    anchor = _state(model, data, config, fit.selection, None, fit, "initial")
+    geometry = None if data.surface is None else data.surface.sparse_geometry(model)
+
+    def evaluate(cfg):
+        params = FittingParameters(model, data, anchor, fit.selection, cfg, geometry=geometry)
+        layout = StageCoordinates.from_parameters(params, cfg.stages[-1].groups)
+        base = params.values()
+        point = layout.pack(base, model.reference, len(data))
+        residuals, jacobians = [], []
+        for start in range(0, len(data), cfg.batch_size):
+            r, j = batch_jacobian(data, params, layout, point, start, min(start + cfg.batch_size, len(data)))
+            residuals.append(r)
+            jacobians.append(j)
+        residual, jacobian = torch.cat(residuals), torch.cat(jacobians)
+        rr, jj = compress_observation_rows(jacobian, residual) if cfg.lm.row_compression else (residual, jacobian)
+        system = SquareRootBlocks.create(jj, rr, point.identity.numel(), cfg.batch_size)
+        scales = system.scales(cfg.lm.diagonal_floor)
+        expr = layout.expression_slice()
+        fixed = bound_mask(point, system.gradient, expr, cfg.expression_limit)
+        step, _ = square_root_step(system, scales, cfg.lm.initial_damping, fixed)
+        evaluation = FitMeasurements(device)
+        objective = evaluation.evaluate(model, data, params, least_squares=True)[0].total
+        accepted, reason, quantities = _trial_step(model, data, params, base, point, layout, system,
+            scales, step, expr, objective, evaluation)
+        return residual, jacobian, step, quantities, reason, accepted is not None
+
+    reference = replace(config, lm=replace(config.lm, jacobian_columns=None, jacobian_rows=8))
+    with torch.autocast(device.type, enabled=False):
+        r, j, step, changes, trial, accepted = evaluate(config)
+        expected_r, expected_j, expected_step, expected_changes, expected_trial, expected_accepted = evaluate(reference)
+    def discrepancy(a, b):
+        return float((a - b).abs().max()) if a.numel() else None
+    return {
+        "reference": "exact reverse rows, differentiation batch 8",
+        "maximum_absolute_residual_difference": discrepancy(r, expected_r),
+        "maximum_absolute_jacobian_difference": discrepancy(j, expected_j),
+        "entrywise_jacobian_equivalent": bool(torch.allclose(j, expected_j, atol=2e-12, rtol=1e-9)),
+        "maximum_shared_step_difference": discrepancy(step.identity, expected_step.identity),
+        "maximum_local_step_difference": discrepancy(step.local, expected_step.local),
+        "trial": {"predicted_reduction": changes[2], "actual_reduction": changes[3], "reason": trial,
+                  "accepted": accepted},
+        "reference_trial": {"predicted_reduction": expected_changes[2], "actual_reduction": expected_changes[3],
+                            "reason": expected_trial, "accepted": expected_accepted},
+    }

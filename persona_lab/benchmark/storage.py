@@ -6,7 +6,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
-from zipfile import BadZipFile
+from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
 
 import numpy as np
 
@@ -119,3 +119,97 @@ def publish_directory(destination, *, completion):
             except OSError:
                 pass
             raise
+
+
+
+def write_json_atomic(path, value):
+    """Write one study record without exposing partial JSON."""
+    path = Path(path)
+    with tempfile.TemporaryDirectory(prefix=f".{path.name}-", dir=path.parent) as directory:
+        temporary = Path(directory) / path.name
+        write_json(temporary, value)
+        temporary.replace(path)
+
+
+def file_digest(path):
+    with Path(path).open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def publish_receipt(stage, identity, output_names):
+    """Seal one complete calculation using the same serialization as benchmark datasets."""
+    write_json(Path(stage) / "receipt.json", {
+        "identity": identity, "files": {name: file_digest(Path(stage) / name) for name in output_names},
+    })
+
+
+def verify_receipt(directory, identity, output_names):
+    directory = Path(directory)
+    receipt = read_json(directory / "receipt.json")
+    require_keys(receipt, {"identity", "files"}, "Calculation receipt")
+    if json_bytes(receipt["identity"]) != json_bytes(identity):
+        raise ValueError(f"Incompatible calculation identity at {directory}")
+    require_keys(receipt["files"], set(output_names), "Calculation receipt files")
+    for name, checksum in receipt["files"].items():
+        path = directory / name
+        if path.is_symlink() or digest_mismatch(path, checksum):
+            raise ValueError(f"Damaged calculation artifact: {path}")
+
+
+def digest_mismatch(path, checksum):
+    return not is_sha256(checksum) or not path.is_file() or file_digest(path) != checksum
+
+
+@contextmanager
+def exclusive_study(directory, *, resume):
+    """Serialize writers to a native benchmark directory in the Linux runner."""
+    import fcntl
+
+    directory = Path(directory)
+    if resume and not directory.is_dir():
+        raise FileNotFoundError(f"Cannot resume missing study: {directory}")
+    if not resume:
+        directory.mkdir(parents=True, exist_ok=False)
+    with (directory / ".study-lock").open("a+") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise ValueError(f"Study already has an active writer: {directory}") from error
+        yield directory
+
+
+def package_study(directory, destination, *, extra_logs=None):
+    """Export stable study artifacts to a new ZIP with hashes of the archived bytes."""
+    directory, destination = Path(directory).resolve(), Path(destination).resolve()
+    if not directory.is_dir() or destination == directory or directory in destination.parents:
+        raise ValueError("The result archive must be outside the existing study directory")
+    if destination.exists():
+        raise FileExistsError(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    roots = [(directory, Path("study"))]
+    if extra_logs is not None:
+        log_dir = Path(extra_logs).resolve()
+        if not log_dir.is_dir() or log_dir == directory or log_dir in directory.parents:
+            raise ValueError("Validation logs must identify their own directory")
+        roots.append((log_dir, Path("validation")))
+    with tempfile.TemporaryDirectory(prefix=f".{destination.name}-", dir=destination.parent) as tmp:
+        path = Path(tmp) / destination.name
+        checksums = []
+        with ZipFile(path, "x", compression=ZIP_DEFLATED) as archive:
+            for root, prefix in roots:
+                for source in sorted(root.rglob("*")):
+                    relative = source.relative_to(root)
+                    if any(part.startswith(".") for part in relative.parts) or source.is_symlink() or not source.is_file():
+                        continue
+                    extensions = (".json", ".npz", ".log", ".txt", ".patch") if prefix.name == "study" else (".json", ".log", ".txt")
+                    if source.suffix not in extensions:
+                        continue
+                    name = (prefix / relative).as_posix()
+                    checksum = hashlib.sha256()
+                    with source.open("rb") as incoming, archive.open(name, "w", force_zip64=True) as outgoing:
+                        for data in iter(lambda: incoming.read(1024 * 1024), b""):
+                            checksum.update(data)
+                            outgoing.write(data)
+                    checksums.append(f"{checksum.hexdigest()}  {name}\n")
+            archive.writestr("SHA256SUMS", "".join(checksums))
+        os.link(path, destination)

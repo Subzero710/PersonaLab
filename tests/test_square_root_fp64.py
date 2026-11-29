@@ -78,3 +78,21 @@ class SquareRootFP64Tests(unittest.TestCase):
         records = [r | {'report_case': 'report.json#/cases/0' if 'reuse_case' in r else f'report.json#/cases/{i}'}
                    for i, r in enumerate(rows)]
         self.assertEqual(len(list(_paired_rows(records))), 5)
+
+
+
+def test_compressed_wide_rank_deficient_system_preserves_predictions():
+    from persona_lab.fitting.schur import BlockVector
+    from persona_lab.fitting.square_root import compress_observation_rows
+
+    jac = torch.tensor([[[1., 2., 2., 0.], [0., 0., 0., 0.]]], dtype=torch.float64)
+    residual = jac.new_tensor([[3., -1.]])
+    r, j = compress_observation_rows(jac, residual)
+    point = BlockVector(jac.new_tensor([.25, .125]), jac.new_tensor([[.5, .7]]))
+    before, after = (SquareRootBlocks.create(matrix, values, 2, 1)
+                     for matrix, values in ((jac, residual), (j, r)))
+    assert after.predicted_reduction(point) == before.predicted_reduction(point)
+    for _, system in enumerate((before, after)):
+        scales = system.scales(1e-12)
+        step, _ = square_root_step(system, scales, 1e-4, torch.zeros_like(scales.local, dtype=torch.bool))
+        assert step.local[0, -1] == 0
