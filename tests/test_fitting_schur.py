@@ -358,3 +358,55 @@ def test_raster_evidence_rejects_counterexamples(kind):
         return r, c, float(r.square().sum()), float(c.square().sum()), 0., 0.
     evidence = levenberg_marquardt._raster_trial_evidence(state(r0, c0), state(r1, c1), predicted, actual, motion)
     assert not evidence["unresolved"]
+
+
+@pytest.mark.parametrize("kind,expected", [
+    ("plateau", "observed_raster_plateau_with_compensated_descent"),
+    ("undamped_sign", "raster_roundoff_changes_reduction_sign"),
+    ("resolvable_undamped", "insufficient_evaluation_resolution_evidence"),
+    ("no_undamped", "insufficient_evaluation_resolution_evidence"),
+    ("zero_prediction", "insufficient_evaluation_resolution_evidence"),
+    ("no_motion", "insufficient_evaluation_resolution_evidence"),
+    ("no_compensated_descent", "insufficient_evaluation_resolution_evidence"),
+    ("native_motion", "insufficient_evaluation_resolution_evidence"),
+    ("replay_mismatch", "insufficient_evaluation_resolution_evidence"),
+])
+def test_raster_plateau_evidence_requires_unresolved_tested_reductions(kind, expected):
+    r0 = torch.tensor([1e-16], dtype=torch.float64)
+    c0 = torch.tensor([1.5e-16], dtype=torch.float64)
+    def state(r, c):
+        return r, c, float(r.square().sum()), float(c.square().sum()), 0., 0.
+    current = state(r0, c0)
+    # The undamped step worsens both evaluations. The damped step has a
+    # strictly improving compensated residual but an unchanged raster residual.
+    undamped = state(r0 + 1e-17, c0 + 1e-17)
+    damped = state(r0.clone(), c0 - 1e-17)
+    def evidence(candidate, name, predicted=1e-33, motion=1e-17, actual=None):
+        if actual is None:
+            actual = current[2] - candidate[2]
+        return levenberg_marquardt._raster_trial_evidence(
+            current, candidate, predicted, actual, motion) | {"kind": name}
+    u = evidence(undamped, "rank_aware_undamped")
+    d = evidence(damped, "damped")
+    assert u["unresolved"] and not u["sign_disagreement"]
+    assert d["unresolved"] and d["sign_disagreement"]
+    assert d["native_observation_change_l2"] == 0
+    assert d["compensated_observation_change_l2"] > 0
+    tested = [u, d]
+    if kind == "undamped_sign":
+        tested[0] = evidence(damped, "rank_aware_undamped")
+    elif kind == "resolvable_undamped":
+        tested[0] = evidence(undamped, "rank_aware_undamped", motion=1e-10)
+    elif kind == "no_undamped":
+        tested = [d]
+    elif kind == "zero_prediction":
+        tested[1] = evidence(damped, "damped", predicted=0.)
+    elif kind == "no_motion":
+        tested[1] = evidence(damped, "damped", motion=0.)
+    elif kind == "no_compensated_descent":
+        tested[1] = evidence(current, "damped")
+    elif kind == "native_motion":
+        tested[1] = evidence(state(r0 + 1e-18, c0 - 1e-17), "damped")
+    elif kind == "replay_mismatch":
+        tested[1] = evidence(damped, "damped", actual=-1.)
+    assert levenberg_marquardt._raster_resolution_reason(tested) == expected

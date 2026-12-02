@@ -389,6 +389,36 @@ def _raster_trial_evidence(current, candidate, predicted, actual, linearized_mot
     }
 
 
+def _raster_resolution_reason(tested):
+    """Classify only the tested reductions, not end-to-end stationarity.
+
+    An unchanged native raster residual with a nonzero, improving compensated
+    displacement is direct evidence of a raster plateau for that candidate.
+    It need not occur on the undamped candidate. All tested candidates must
+    still satisfy the existing empirical uncertainty guards.
+    """
+    if not tested or not all(item["unresolved"] for item in tested):
+        return "insufficient_evaluation_resolution_evidence"
+    if not any(item["kind"] == "rank_aware_undamped" for item in tested):
+        return "insufficient_evaluation_resolution_evidence"
+    if any(item["sign_disagreement"] and item["kind"] == "rank_aware_undamped"
+           for item in tested):
+        return "raster_roundoff_changes_reduction_sign"
+    if any(item["kind"] == "damped"
+           and item["sign_disagreement"]
+           and item["objective_replay_matches"]
+           and item["normal_squared_residuals"]
+           and item["predicted_reduction"] > 0
+           and item["actual_reduction"] == 0
+           and item["native_observation_change_l2"] == 0
+           and item["linearized_observation_l2"] > 0
+           and item["compensated_observation_change_l2"] > 0
+           and item["compensated_reduction"] > item["conditional_compensated_objective_accumulation_allowance"]
+           for item in tested):
+        return "observed_raster_plateau_with_compensated_descent"
+    return "insufficient_evaluation_resolution_evidence"
+
+
 def _rank_precision_evidence(data, parameters, layout, base, position, system, tested, current_loss,
                              rank_record, measurements):
     """Inspect every rejected correction at this state, without changing acceptance.
@@ -432,11 +462,8 @@ def _rank_precision_evidence(data, parameters, layout, base, position, system, t
         estimate = eta * gain if gain is not None else None
         evidence[f"current_raster_only_{metric}_correction_uncertainty_estimate"] = (
             estimate if estimate is not None and math.isfinite(estimate) else None)
-    evidence["precision_limited"] = (all(item["unresolved"] for item in evidence["tested"])
-                                     and any(item["sign_disagreement"] and item["kind"] == "rank_aware_undamped"
-                                             for item in evidence["tested"]))
-    evidence["reason"] = ("raster_roundoff_changes_reduction_sign" if evidence["precision_limited"]
-                          else "insufficient_evaluation_resolution_evidence")
+    evidence["reason"] = _raster_resolution_reason(evidence["tested"])
+    evidence["precision_limited"] = evidence["reason"] != "insufficient_evaluation_resolution_evidence"
     return evidence["precision_limited"]
 
 
@@ -661,7 +688,7 @@ def fit_stage(model, data, parameters, stage, groups, values, stats, measurement
                 if rank_trial is not None and _rank_precision_evidence(
                         data, parameters, layout, base, position, system, tested, values.total, rank_record, measurements):
                     rank_record["termination_reason_code"] = "precision_limited_raster_roundoff"
-                    return values, stats, "stopped", "precision_limited_raster_roundoff: rejected corrections below demonstrated FP64 raster evaluation resolution"
+                    return values, stats, "stopped", "precision_limited_raster_roundoff: tested corrections unresolved at measured FP64 raster resolution"
                 if rank_record is not None:
                     rank_record["termination_reason_code"] = "no_acceptable_step"
                 if options.arithmetic_dtype == "float32" and _precision_limited(values, scaled_norm, reason):
@@ -673,7 +700,7 @@ def fit_stage(model, data, parameters, stage, groups, values, stats, measurement
             if rank_trial is not None and _rank_precision_evidence(
                     data, parameters, layout, base, position, system, tested, values.total, rank_record, measurements):
                 rank_record["termination_reason_code"] = "precision_limited_raster_roundoff"
-                return values, stats, "stopped", "precision_limited_raster_roundoff: rejected corrections below demonstrated FP64 raster evaluation resolution"
+                return values, stats, "stopped", "precision_limited_raster_roundoff: tested corrections unresolved at measured FP64 raster resolution"
             if rank_record is not None:
                 rank_record["termination_reason_code"] = "no_acceptable_step"
             if options.arithmetic_dtype == "float32" and _precision_limited(values, scaled_norm, reason):
