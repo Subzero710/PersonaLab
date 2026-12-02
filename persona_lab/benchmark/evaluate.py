@@ -328,6 +328,7 @@ def evaluate_native_state(model, truth, fit, snapshot, observations, clean, *,
     from ..coordinates import gnm_to_frontal_axes
     from ..fitting.observations import prepare_observations
     from ..fitting.parameters import copy_camera
+    from ..fitting.results import anatomical_validity_record
     from ..geometry_visibility import surface_visibility
     from ..gnm_geometry import load_sparse_landmarks
     from .metrics import native_coefficient_errors, native_vertex_errors, projection_summary
@@ -435,7 +436,7 @@ def evaluate_native_state(model, truth, fit, snapshot, observations, clean, *,
         "visible_mesh": "truth visibility and raster inclusion; estimate must project with valid depth",
         "held_out_vertices": "native vertices outside the union of all active training support",
         "held_out_vertex_count": int((~support).sum()), "oracle_locations_with_training_vertex_support": ref_overlap,
-        "anatomical_constraints": {"status": "unavailable", "reason": "No verified optimizer-ready GNM definitions"},
+        "anatomical_constraints": anatomical_validity_record(),
         "identity": native_coefficient_errors(snapshot.identity, cpu(truth.identity), tuple(head.identity_names),
                                              trainable=fit.selection.identity, regions=gnm_utils.identity_regions_indices(head)),
         "expression": native_coefficient_errors(snapshot.expression, cpu(truth.expressions), tuple(head.expression_names),

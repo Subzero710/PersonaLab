@@ -8,7 +8,7 @@ import math
 
 import torch
 
-from .monitoring import measure_operation
+from .monitoring import finite_norm, measure_operation
 from .schur import BlockVector, _scale
 
 
@@ -55,9 +55,11 @@ class SquareRootBlocks:
             b = b + self.prior_slope.local.square()
         return BlockVector(_scale(a, floor), _scale(b, floor))
 
+    def observation_change(self, step):
+        return self.shared @ step.identity + (self.local @ step.local.unsqueeze(-1)).squeeze(-1)
+
     def predicted_reduction(self, step):
-        delta = (self.shared @ step.identity +
-                 (self.local @ step.local.unsqueeze(-1)).squeeze(-1))
+        delta = self.observation_change(step)
         reduction = (-delta * (2 * self.residual + delta)).sum()
         if self.prior_slope is not None:
             for name in ("identity", "local"):
@@ -138,3 +140,148 @@ def square_root_step(system, scales, damping, fixed_local, *, operations=None):
     if not torch.isfinite(step.identity).all() or not torch.isfinite(step.local).all():
         raise FloatingPointError("Nonfinite square-root LM step")
     return step, {}
+
+
+def _rank_svd(matrix, rows, columns, relative_tolerance, *, reference=None, complete_right=False):
+    """Keep a full right basis only for an underdetermined shared block."""
+    if min(matrix.shape):
+        driver = {"driver": "gesvd"} if matrix.device.type == "cuda" else {}
+        left, singular, right = torch.linalg.svd(
+            matrix, full_matrices=complete_right and matrix.shape[0] < matrix.shape[1], **driver,
+        )
+    else:
+        left = matrix[:, :0]
+        singular = matrix.new_empty(0)
+        right = (torch.eye(matrix.shape[1], dtype=matrix.dtype, device=matrix.device)
+                 if complete_right else matrix.new_empty((0, matrix.shape[1])))
+    leading = float(singular[0]) if singular.numel() else 0.
+    reference = leading if reference is None else reference
+    rtol = torch.finfo(matrix.dtype).eps * max(rows, columns) if relative_tolerance is None else relative_tolerance
+    cutoff = reference * rtol
+    rank = int((singular > cutoff).sum())
+    smallest = float(singular[rank - 1]) if rank else None
+    condition = leading / smallest if smallest else None
+    return left[:, :rank], singular[:rank], right, {
+        "rank": rank, "free_columns": columns, "rows": rows, "reference_norm": reference,
+        "relative_cutoff": rtol, "absolute_cutoff": cutoff, "largest_singular_value": leading,
+        "smallest_retained_singular_value": smallest,
+        "retained_condition": condition if condition is not None and math.isfinite(condition) else None,
+    }
+
+
+@dataclass(frozen=True, slots=True)
+class RankAwareBlocks:
+    """Numerical row and null spaces of the free equilibrated block system."""
+
+    correction: BlockVector
+    local_rows: tuple[torch.Tensor, ...]
+    coupled_null: torch.Tensor
+    weak_shared: torch.Tensor
+    weak_local: tuple[torch.Tensor, ...]
+    fixed_local: torch.Tensor
+    diagnostics: dict
+
+    def project(self, step, scales):
+        """Project in the equilibrated metric and map both parts back to native units."""
+        shared = step.identity / scales.identity
+        local = (step.local / scales.local).masked_fill(self.fixed_local, 0)
+        flat = torch.cat((shared, local.flatten()))
+        coupled = self.coupled_null @ (self.coupled_null.mT @ flat)
+        shared_null, local_coupled = coupled.split((shared.numel(), local.numel()))
+        local_null = torch.stack([value - basis @ (basis.mT @ value) for value, basis in
+                                  zip(local, self.local_rows, strict=True)]) + local_coupled.reshape_as(local)
+        local_null = local_null.masked_fill(self.fixed_local, 0)
+        return (
+            BlockVector((shared - shared_null) * scales.identity, (local - local_null) * scales.local),
+            BlockVector(shared_null * scales.identity, local_null * scales.local),
+        )
+
+    def displacement(self, system, step, scales):
+        visible, invisible = self.project(step, scales)
+        shared = visible.identity / scales.identity
+        local = visible.local / scales.local
+        weak_shared = self.weak_shared @ (self.weak_shared.mT @ shared)
+        weak_local = torch.stack([basis @ (basis.mT @ value) for basis, value in
+                                  zip(self.weak_local, local, strict=True)])
+        return {
+            "total_native_l2": finite_norm(step.identity, step.local),
+            "total_equilibrated_l2": finite_norm(step.identity / scales.identity, step.local / scales.local),
+            "observable_native_l2": finite_norm(visible.identity, visible.local),
+            "observable_equilibrated_l2": finite_norm(shared, local),
+            "numerical_null_native_l2": finite_norm(invisible.identity, invisible.local),
+            "numerical_null_equilibrated_l2": finite_norm(invisible.identity / scales.identity,
+                                                         invisible.local / scales.local),
+            "weak_block_native_l2": finite_norm(weak_shared * scales.identity, weak_local * scales.local),
+            "weak_block_equilibrated_l2": finite_norm(weak_shared, weak_local),
+            "linearized_observation_l2": finite_norm(system.observation_change(step)),
+            "null_part_observation_l2": finite_norm(system.observation_change(invisible)),
+            "predicted_reduction": system.predicted_reduction(step),
+        }
+
+
+def rank_aware_blocks(system, scales, fixed_local, row_counts, *, relative_tolerance, weak_limit, operations=None):
+    """Solve the free, undamped data problem in the equilibrated minimum-step metric."""
+    if system.residual.dtype != torch.float64 or system.prior_slope is not None:
+        raise ValueError("Rank-aware least squares requires FP64 data-only residuals")
+    a, b, r = system.shared, system.local, system.residual
+    n, _, p = a.shape
+    q = b.shape[-1]
+    if len(row_counts) != n or fixed_local.shape != (n, q):
+        raise ValueError("Rank-aware blocks require original row counts and local bound masks")
+
+    scale_b = scales.local.masked_fill(fixed_local, 0)
+    reduced = a.new_empty((0, p + 1))
+    shared_energy = a.new_zeros(())
+    local_rows, weak_local, local_stats = [], [], []
+    coupling, particular = [], []
+    free_counts = (q - fixed_local.sum(dim=1)).tolist()
+    for index, (rows, free) in enumerate(zip(row_counts, free_counts, strict=True)):
+        aa, bb = a[index] * scales.identity, b[index] * scale_b[index]
+        shared_energy = shared_energy + aa.square().sum()
+        rhs = torch.cat((aa, r[index, :, None]), dim=1)
+        with measure_operation(operations, "rank_aware_local_svd"):
+            left, singular, right, info = _rank_svd(bb, rows, free, relative_tolerance)
+        basis = right[:len(singular)].mT.masked_fill(fixed_local[index, :, None], 0)
+        top = left.mT @ rhs
+        back = -(basis / singular) @ top
+        coupling.append(back[:, :p])
+        particular.append(back[:, p])
+        local_rows.append(basis)
+        weak_local.append(basis[:, singular <= weak_limit])
+        local_stats.append(info)
+        if p:
+            # Compress the residual-space Schur factor incrementally.
+            with measure_operation(operations, "rank_aware_shared_qr"):
+                reduced = torch.linalg.qr(torch.cat((reduced, rhs - left @ top)), mode="r").R
+    coupling = torch.stack(coupling)
+    particular = torch.stack(particular)
+    with measure_operation(operations, "rank_aware_shared_svd"):
+        left, singular, right, shared_info = _rank_svd(
+            reduced[:, :p], sum(row_counts), p, relative_tolerance,
+            reference=float(shared_energy.sqrt()), complete_right=True,
+        )
+    shared_basis = right[:len(singular)].mT
+    shared_particular = -shared_basis @ ((left.mT @ reduced[:, p]) / singular)
+    local_particular = particular + coupling @ shared_particular
+    shared_null = right[len(singular):].mT
+    null_lift = torch.cat((shared_null, (coupling @ shared_null).reshape(n * q, shared_null.shape[1])))
+    with measure_operation(operations, "rank_aware_null_qr"):
+        if shared_null.shape[1]:
+            null_lift = torch.linalg.qr(null_lift, mode="reduced").Q
+    # The particular solution already uses each local row space. Remove the
+    # coupled shared/local null space to select the joint minimum-step solution.
+    flat = torch.cat((shared_particular, local_particular.flatten()))
+    y = flat - null_lift @ (null_lift.mT @ flat)
+    ya, yb = y.split((p, n * q))
+    correction = BlockVector(ya * scales.identity, yb.reshape(n, q) * scale_b)
+    finite_norm(correction.identity, correction.local)
+    rank = shared_info["rank"] + sum(info["rank"] for info in local_stats)
+    free = p + sum(free_counts)
+    return RankAwareBlocks(
+        correction, tuple(local_rows), null_lift, shared_basis[:, singular <= weak_limit],
+        tuple(weak_local), fixed_local,
+        {"coordinate_system": "equilibrated_free_parameters", "rank": rank, "free_columns": free,
+         "nullity": free - rank, "weak_block_singular_limit": weak_limit,
+         "shared_reference": "unprojected_shared_frobenius_norm",
+         "reduced_shared": shared_info, "local": local_stats},
+    )

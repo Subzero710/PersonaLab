@@ -6,7 +6,7 @@ from time import perf_counter
 import pytest
 import torch
 
-from persona_lab.benchmark.configuration import NativeCase
+from persona_lab.benchmark.configuration import NativeCase, native_cases
 from persona_lab.benchmark.fitting_study import _native_case_config
 from persona_lab.benchmark.generate import native_initialization, native_observations, native_subject
 from persona_lab.benchmark.model import load_benchmark_model
@@ -192,7 +192,81 @@ def test_native_study_resumes_completed_fit_after_interrupted_diagnostics(tmp_pa
         key = f"observability:{at}"
         assert all(row["stages"][key]["status"] == "completed" for row in final["cases"])
         assert final["cases"][1]["stages"][key]["reused"]
+        diagnostic_id = final["cases"][0]["stages"][key]["id"]
+        payload = args.output / "diagnostics" / diagnostic_id
+        assert (payload / "receipt.json").is_file()
+        diagnostic = read_json(payload / "observability.json")["diagnostics"]
+        assert diagnostic["state"] == at
+        assert diagnostic["parameter_count"] == 253
+        assert diagnostic["identity"]["fixed_nuisance"]["thresholds"]["1e-08"]["error_decomposition"]
+    evaluated = final["cases"][0]["stages"]["evaluation"]
+    metrics = read_json(args.output / "evaluation" / evaluated["id"] / "metrics.json")
+    assert all(state["status"] == "unsupported" and state["metrics"] is None
+               for state in metrics["anatomical_validity"]["states"].values())
     assert read_json(manifest) == first
+
+
+def test_experiment_f_plan_reuses_measurements_but_not_fit_identity(tmp_path):
+    from types import SimpleNamespace
+    from persona_lab.benchmark import fitting_study as study
+    from persona_lab.benchmark.storage import write_json
+
+    case_file = tmp_path / "cases.json"
+    write_json(case_file, {"experiment_f": {"matrix": "pilot", "identity_weight": 1e-6,
+                                           "expression_weight": 2e-5}})
+    args = SimpleNamespace(native_study="configured", native_cases=case_file, seeds=(42,),
+                           native_jacobian="columns", native_differentiation_batch=32,
+                           native_iterations=1, native_batch_size=1, native_row_compression=True)
+    model = load_benchmark_model(os.environ["PERSONALAB_GNM_MODEL_FILE"], dtype="float64", device="cpu")
+    cases = tuple(row for row in native_cases(args) if row.representation == "oracle620")
+    definitions = {"oracle620": oracle_definition(model, 620)}
+    _, plan = study._native_plan(model, cases, definitions, args, {"source": "test fixture"})
+    base, regularized, geometry, both = plan["cases"]
+    assert base["planned_input_id"] == regularized["planned_input_id"]
+    assert base["fit_id"] != regularized["fit_id"]
+    assert len({row["ablation_match_id"] for row in plan["cases"]}) == 1
+    assert base["coefficient_regularization"]["identity"]["strength"] == 0.
+    assert regularized["coefficient_regularization"]["expression"]["strength"] == 2e-5
+    assert all(row["anatomical_constraints"]["status"] == "unsupported" and row["fit_id"] is None
+               for row in (geometry, both))
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_native_regularized_trial_and_batch_invariance(device):
+    import numpy as np
+
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    model = load_benchmark_model(os.environ["PERSONALAB_GNM_MODEL_FILE"], dtype="float64", device=device)
+    definition = oracle_definition(model, 96)
+    case = NativeCase("regularized", "oracle620", 42, views=2,
+        initialization_seeds={"identity": 81, "expression": 82},
+        fit_options={"identity_weight": 1e-6, "expression_weight": 2e-5,
+                     "identity_region_weights": {"eyes": 0.}, "expression_region_weights": {"tongue": 0.}})
+    truth = native_subject(model, case.seed, case.views)
+    observations = native_observations(model, definition, case.seed, truth, known_cameras=True,
+                                       visibility="oracle", id_prefix="regularized")
+    observations, init = native_initialization(model, case, observations, truth)
+    id_weights = np.array([0. if name.startswith("eyes_") else 1e-6 for name in model.head.identity_names])
+    exp_weights = np.array([0. if name.startswith("tongue_") else 2e-5 for name in model.head.expression_names])
+    fits = []
+    for batch in (1, 2):
+        config = _native_case_config(case, 1, batch, True)
+        fit = fit_identity(model, observations, config, initial=init, correspondences=definition)
+        assert fit.final is not None, fit.reason
+        start, end = fit.optimization.initial_objective, fit.optimization.final_objective
+        for loss, state in ((start, fit.initial), (end, fit.final)):
+            assert loss.identity == pytest.approx(np.mean(id_weights * state.identity**2), rel=1e-13)
+            assert loss.expression == pytest.approx(np.mean(exp_weights * state.expression**2), rel=1e-13)
+            assert loss.anatomy == 0.
+            assert loss.total == pytest.approx(loss.landmarks + loss.identity + loss.expression, rel=1e-13)
+        trial, = [trial for trial in fit.optimization.trials if trial.accepted]
+        assert trial.actual_reduction == pytest.approx(start.total - end.total, rel=1e-12)
+        assert trial.acceptance_ratio == pytest.approx(trial.actual_reduction / trial.predicted_reduction, rel=1e-12)
+        fits.append(fit)
+    for field in ("identity", "expression"):
+        np.testing.assert_allclose(getattr(fits[0].final, field), getattr(fits[1].final, field),
+                                   atol=2e-10, rtol=1e-9)
 
 
 

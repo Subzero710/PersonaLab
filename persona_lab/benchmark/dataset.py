@@ -532,6 +532,7 @@ def native_problem(model, case, definition, config, provenance, *, frozen=None, 
         initial_arrays = {name: getattr(state, name).detach().cpu().numpy() for name in ARRAY_FIELDS}
         identity = {
             "source": provenance, "configuration": config.to_dict(), "inputs": inputs,
+            "coefficient_regularization": config.coefficient_regularization(),
             "initial_parameters_sha256": digest_arrays(initial_arrays),
             "initial_cameras": [camera_to_record(camera) for camera in state.cameras],
             "training_fit_id": None if training is None else digest_json(training.fit_identity),

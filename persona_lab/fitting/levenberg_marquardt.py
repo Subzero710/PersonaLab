@@ -10,7 +10,7 @@ from .losses import lm_dtype, project_landmarks, regularization_residual, weight
 from .monitoring import Linearization, OptimizationUpdate, Trial, finite_norm, measure_operation
 from .parameters import FOCAL_PARAMETERS, InvalidGeometry, PARAMETER_GROUPS, SHARED_PARAMETERS
 from .schur import BlockVector, NormalBlocks, column_scales, damped_schur_step
-from .square_root import SquareRootBlocks, compress_observation_rows, square_root_step
+from .square_root import SquareRootBlocks, compress_observation_rows, rank_aware_blocks, square_root_step
 from .batched_jacobian import batch_jacobian, residual_fp32_batch, residual_fp64_batch
 from .jacobian_columns import independent_column_jacobian
 
@@ -169,6 +169,19 @@ def normal_blocks(model, data, parameters, layout, base, position, *, operations
     return NormalBlocks(identity, coupling, local, BlockVector(gradient_a, gradient_b))
 
 
+def regularization_blocks(parameters, layout, position):
+    """Put the residual and its diagonal derivative in the active LM layout."""
+    prior = BlockVector(torch.zeros_like(position.identity), torch.zeros_like(position.local))
+    slopes = BlockVector(torch.zeros_like(position.identity), torch.zeros_like(position.local))
+    for name, columns in layout.shared_columns():
+        residual, slope = regularization_residual(parameters, name, position.identity[columns])
+        prior.identity[columns], slopes.identity[columns] = residual, slope
+    for name, columns in layout.columns():
+        residual, slope = regularization_residual(parameters, name, position.local[:, columns])
+        prior.local[:, columns], slopes.local[:, columns] = residual, slope
+    return prior, slopes
+
+
 @torch.no_grad()
 def square_root_blocks(data, parameters, layout, position, *, operations=None):
     residuals = jacobians = None
@@ -193,14 +206,7 @@ def square_root_blocks(data, parameters, layout, position, *, operations=None):
         del residual, jacobian
     options = {}
     if parameters.config.lm.fp64_square_root:
-        prior = BlockVector(torch.zeros_like(position.identity), torch.zeros_like(position.local))
-        slopes = BlockVector(torch.zeros_like(position.identity), torch.zeros_like(position.local))
-        for name, columns in layout.shared_columns():
-            residual, slope = regularization_residual(parameters, name, position.identity[columns])
-            prior.identity[columns], slopes.identity[columns] = residual, slope
-        for name, columns in layout.columns():
-            residual, slope = regularization_residual(parameters, name, position.local[:, columns])
-            prior.local[:, columns], slopes.local[:, columns] = residual, slope
+        prior, slopes = regularization_blocks(parameters, layout, position)
         if bool(slopes.identity.any() | slopes.local.any()):
             options = {"prior_residual": prior, "prior_slope": slopes}
     return SquareRootBlocks.create(jacobians, residuals, position.identity.numel(), batch, **options)
@@ -251,6 +257,11 @@ def _step_norms(effective, scales):
         _lm_norm(effective.identity, effective.local),
         _lm_norm(effective.identity / scales.identity, effective.local / scales.local),
     )
+
+
+def _small_step(norms, tolerances):
+    return all(tolerance is None or norm <= tolerance
+               for norm, tolerance in zip(norms, tolerances, strict=True))
 
 
 def _focal_norms(layout, vector, scales, *, gradient=False):
@@ -329,6 +340,7 @@ def fit_stage(model, data, parameters, stage, groups, values, stats, measurement
     square_root = options.uses_square_root
     solve_step = partial(square_root_step, operations=operations) if square_root else damped_schur_step
     scale_columns = (lambda system, floor: system.scales(floor)) if square_root else column_scales
+    row_counts = tuple(2 * count for count in data.counts.tolist()) if options.rank_aware else ()
     for index in range(stage.iterations):
         measurements.jacobian_evaluations += 1
         with measurements.time("jacobian"):
@@ -396,30 +408,66 @@ def fit_stage(model, data, parameters, stage, groups, values, stats, measurement
         gradient_ready = scaled_norm <= options.scaled_gradient_tolerance and (
             config.gradient_tolerance is None or projected_norm <= config.gradient_tolerance
         )
+        rank_model = rank_record = rank_trial = None
+        if options.rank_aware:
+            with measurements.time("linear_solve"):
+                rank_model = rank_aware_blocks(
+                    system, scales, fixed_local, row_counts, operations=operations,
+                    relative_tolerance=options.rank_relative_tolerance,
+                    weak_limit=math.sqrt(options.minimum_damping),
+                )
+            rank_record = rank_model.diagnostics.copy()
         probe_norms = (None, None)
         focal_probe = None
         step_tolerances = (options.native_step_tolerance, options.scaled_step_tolerance)
         check_step = any(tolerance is not None for tolerance in step_tolerances)
+        step_ready = not check_step
+        precision_limited = False
         if gradient_ready and check_step:
             # Strong damping can make a large unresolved displacement appear small.
-            # Probe at the configured floor without evaluating or accepting a trial.
+            # Probe at the configured damping floor without committing the candidate.
             with measurements.time("linear_solve"):
                 probe, _ = solve_step(system, scales, options.minimum_damping, fixed_local)
             point = _candidate(position, probe, expression_slice, config.expression_limit)
             effective = _effective_step(position, point, system.gradient.identity.dtype)
             probe_norms = _step_norms(effective, scales)
             focal_probe = _focal_norms(layout, effective, scales)
+            step_ready = _small_step(probe_norms, step_tolerances)
+            if rank_model is not None:
+                damped = rank_model.displacement(system, effective, scales)
+                _, probe_status, (_, _, _, actual_reduction, _) = _trial_step(
+                    model, data, parameters, base, position, layout, system, scales,
+                    probe, expression_slice, values.total, measurements, operations=operations,
+                )
+                damped.update(actual_reduction=actual_reduction, evaluation=probe_status)
+                correction = rank_model.correction
+                undamped = rank_model.displacement(system, correction, scales)
+                rank_record.update(minimum_damping_probe=damped, undamped_correction=undamped)
+                undamped_ready = _small_step(_step_norms(correction, scales), step_tolerances)
+                observable_ready = _small_step(
+                    (damped["observable_native_l2"], damped["observable_equilibrated_l2"]), step_tolerances,
+                )
+                step_ready = undamped_ready and observable_ready and not probe_status.startswith(
+                    ("invalid_geometry:", "nonfinite_trial:"),
+                )
+                if not undamped_ready:
+                    rank_trial = correction
+                    precision_limited = (
+                        torch.equal(position.identity + correction.identity, position.identity)
+                        and torch.equal(position.local + correction.local, position.local)
+                    )
         measurements.linearizations.append(Linearization(
             stage.name, index, values.total, damping, projected_norm, scaled_norm,
             int(fixed_local.sum()), *probe_norms,
-            _focal_norms(layout, gradient, scales, gradient=True), focal_probe,
+            _focal_norms(layout, gradient, scales, gradient=True), focal_probe, rank_record,
         ))
         if index == 0 or len(measurements.updates) % config.log_every == 0:
             record(stage.name, index, values, stats, norms)
-        if gradient_ready and all(
-            tolerance is None or norm <= tolerance
-            for norm, tolerance in zip(probe_norms, step_tolerances, strict=True)
-        ):
+        if precision_limited:
+            return values, stats, "stopped", "FP64 rounding prevents the unresolved rank-aware displacement"
+        if gradient_ready and step_ready:
+            if rank_model is not None and rank_record["nullity"]:
+                return values, stats, "converged", "observable stationarity reached with numerical data null space"
             reason = "scaled projected gradient and displacement tolerances reached" if check_step else (
                 "scaled projected gradient tolerance reached"
             )
@@ -428,12 +476,15 @@ def fit_stage(model, data, parameters, stage, groups, values, stats, measurement
         trial = 0
         while trial < options.max_trials:
             trial += 1
+            undamped_trial = trial == 1 and rank_trial is not None
+            trial_damping = 0. if undamped_trial else damping
             try:
                 with measurements.time("linear_solve"):
-                    step, condition = solve_step(system, scales, damping, fixed_local)
+                    step, condition = ((rank_trial, {}) if undamped_trial else
+                                       solve_step(system, scales, damping, fixed_local))
             except (FloatingPointError, RuntimeError) as error:
                 measurements.add_trial(Trial(
-                    stage.name, index, trial, damping, False, str(error), scaled_norm,
+                    stage.name, index, trial, trial_damping, False, str(error), scaled_norm,
                     None, None, None, None, {},
                 ))
                 raise
@@ -443,9 +494,15 @@ def fit_stage(model, data, parameters, stage, groups, values, stats, measurement
             )
             native_step, scaled_step, predicted, actual, ratio = reductions
             focal = _trial_focal_displacement(layout, position, step, scales) if native_step is not None else None
+            kind = displacement = None
+            if rank_model is not None:
+                kind = "rank_aware_undamped" if undamped_trial else "damped"
+                if candidate is not None:
+                    effective = _effective_step(position, candidate[0], system.gradient.identity.dtype)
+                    displacement = rank_model.displacement(system, effective, scales)
             measurements.add_trial(Trial(
-                stage.name, index, trial, damping, candidate is not None, reason, scaled_norm,
-                native_step, predicted, actual, ratio, condition, scaled_step, focal,
+                stage.name, index, trial, trial_damping, candidate is not None, reason, scaled_norm,
+                native_step, predicted, actual, ratio, condition, scaled_step, focal, kind, displacement,
             ))
             if candidate is not None:
                 position, values, stats = candidate
@@ -462,6 +519,10 @@ def fit_stage(model, data, parameters, stage, groups, values, stats, measurement
                 measurements.stage_damping = damping
                 measurements.trace_accepted_state(parameters, len(data), values)
                 break
+            if undamped_trial:
+                # The undamped candidate uses one trial. The existing damping
+                # schedule supplies the remaining trials at this linearization.
+                continue
             if damping >= options.maximum_damping:
                 if options.arithmetic_dtype == "float32" and _precision_limited(values, scaled_norm, reason):
                     return values, stats, "stopped", "FP32 small-residual stagnation; recovery targets evaluated separately"

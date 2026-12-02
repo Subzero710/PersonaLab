@@ -48,6 +48,8 @@ class Trial:
     conditioning: dict[str, float | None]
     scaled_parameter_update_norm: float | None = None
     focal_step_norms: dict[str, float] | None = None
+    step_kind: str | None = None
+    displacement: dict | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,6 +65,7 @@ class Linearization:
     minimum_damping_probe_scaled_norm: float | None
     focal_gradient_norms: dict[str, float] | None = None
     minimum_damping_probe_focal_norms: dict[str, float] | None = None
+    rank_aware: dict | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,11 +82,11 @@ class OptimizationDiagnostics:
 
 
 def optimization_record(diagnostics):
-    """Serialize focal diagnostics when applicable, preserving fixed-focal records."""
+    """Serialize opt-in diagnostics while preserving historical records."""
     record = asdict(diagnostics)
     for section, names in (
-        ("updates", ("focal_factors",)), ("trials", ("focal_step_norms",)),
-        ("linearizations", ("focal_gradient_norms", "minimum_damping_probe_focal_norms")),
+        ("updates", ("focal_factors",)), ("trials", ("focal_step_norms", "step_kind", "displacement")),
+        ("linearizations", ("focal_gradient_norms", "minimum_damping_probe_focal_norms", "rank_aware")),
     ):
         for item in record[section]:
             for name in names:

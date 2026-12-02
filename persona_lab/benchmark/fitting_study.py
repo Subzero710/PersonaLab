@@ -19,14 +19,14 @@ from ..dense_reference import oracle_definition
 from ..facepoints_audit import load_published_definition
 from ..gnm_geometry import root_translation_probe
 from ..fitting import FitConfig, FitInitialization, ObservationInitialization, Stage, fit_identity, load_result
-from ..fitting.configuration import SOLVERS, LevenbergMarquardtConfig
+from ..fitting.configuration import GNM_FITTING_REPORT, SOLVERS, LevenbergMarquardtConfig
 from ..fitting.monitoring import OperationTimings, optimization_record, peak_rss_bytes
 from ..fitting.observability import identity_observability, native_observability
 from ..fitting.observations import prepare_observations
 from ..fitting.parameters import TensorState
-from ..fitting.results import ARRAY_FIELDS, FAILED_STATUSES, FitState, _write_result
+from ..fitting.results import ARRAY_FIELDS, FAILED_STATUSES, FitState, _write_result, anatomical_validity_record
 from . import camera_calibration, focal_convergence, focal_estimation, focal_scalability, scalability_report
-from .configuration import _parse_device, native_cases, resolve_config
+from .configuration import EXPERIMENT_F_CELLS, _parse_device, native_cases, resolve_config
 from .dataset import camera_from_record, camera_to_record, load_dataset, native_input_arrays, native_problem
 from .evaluate import _pool_expression, _pool_reprojection, _score_observation, evaluate_native_state
 from .full_native_camera import (
@@ -938,7 +938,8 @@ _NATIVE_STUDIES = ("smoke", "defects", "scalability", "mandatory", "jacobian-pil
 _NATIVE_FORMAT = "personalab-native-fitting-study-v1"
 
 
-def _native_case_config(case, iterations, batch_size, row_compression):
+def _native_case_config(case, iterations, batch_size, row_compression, *,
+                        rank_aware=False, rank_relative_tolerance=None):
     known = case.camera.startswith("known")
     weak = case.camera.endswith("weak-perspective")
     focal = "fixed" if known or weak else ("shared" if case.camera.endswith("shared-focal") else "per-observation")
@@ -950,7 +951,8 @@ def _native_case_config(case, iterations, batch_size, row_compression):
     lm = LevenbergMarquardtConfig(fp64_square_root=True, row_compression=row_compression,
         jacobian_rows=case.differentiation_batch if case.jacobian == "rows" else 8,
         jacobian_columns=case.differentiation_batch if case.jacobian == "columns" else None,
-        native_step_tolerance=1e-7, scaled_gradient_tolerance=1e-12)
+        native_step_tolerance=1e-7, scaled_gradient_tolerance=1e-12,
+        rank_aware=rank_aware, rank_relative_tolerance=rank_relative_tolerance)
     config = FitConfig(camera_mode="known" if known else "estimated",
         camera_model=None if known else ("weak-perspective" if weak else "perspective"),
         focal_mode=focal, initial_focal_factor=None if focal == "fixed" else 1.5,
@@ -976,6 +978,13 @@ def _native_definitions(model, cases, release):
 
 def _native_plan(model, cases, definitions, args, provenance):
     computed, plans = {}, []
+    def configuration(case):
+        return _native_case_config(
+            case, args.native_iterations, args.native_batch_size, args.native_row_compression,
+            rank_aware=getattr(args, "native_rank_aware", False),
+            rank_relative_tolerance=getattr(args, "native_rank_rtol", None),
+        )
+
     def prepare(case, training=None):
         values = asdict(case)
         effective = {key: value for key, value in values.items() if key not in
@@ -983,7 +992,7 @@ def _native_plan(model, cases, definitions, args, provenance):
                       "hypothetical", "joint_parameter_limit", "evaluate_visibility")}
         signature = digest_json(effective)
         if signature not in computed:
-            config = _native_case_config(case, args.native_iterations, args.native_batch_size, args.native_row_compression)
+            config = configuration(case)
             print(f"Planning {case.representation}, seed {case.seed}, {case.views} views, {case.variables}", flush=True)
             computed[signature] = native_problem(model, case, definitions[case.representation], config,
                                                   provenance, training=training)
@@ -1004,6 +1013,7 @@ def _native_plan(model, cases, definitions, args, provenance):
     diagnostic = set()
     numbered_repetitions = 0
     manifest = []
+    ablations = defaultdict(dict)
     for case, problem, training in plans:
         fit_id = None if problem is None or problem.fit_identity is None else digest_json(problem.fit_identity)
         training_id = None if training is None else digest_json(training.fit_identity)
@@ -1020,9 +1030,37 @@ def _native_plan(model, cases, definitions, args, provenance):
                 diagnostic.add(key)
         if case.repetition is not None and not case.warmup:
             numbered_repetitions += 1
-        manifest.append({"configuration": asdict(case), "fit_id": fit_id, "training_fit_id": training_id,
+        config = problem.config if problem is not None else configuration(case)
+        record = {"configuration": asdict(case), "fit_id": fit_id, "training_fit_id": training_id,
             "planned_input_id": None if problem is None else digest_json(problem.inputs),
-            "reused_fit": reused, "reused_diagnostics": reused_diagnostics})
+            "initial_parameters_sha256": None if fit_id is None else problem.fit_identity["initial_parameters_sha256"],
+            "reused_fit": reused, "reused_diagnostics": reused_diagnostics,
+            "fit_configuration": config.to_dict(),
+            "coefficient_regularization": config.coefficient_regularization(),
+            "anatomical_constraints": ({"status": "unsupported", "selection": None, "strengths": None,
+                                          "reason": case.blocked_reason, "source": GNM_FITTING_REPORT}
+                                        if case.blocked_reason
+                                        else {"status": "disabled", "selection": [], "strengths": {}})}
+        if case.experiment_f:
+            condition = {key: value for key, value in record["configuration"].items()
+                         if key not in ("label", "fit_options", "blocked_reason")}
+            match_id = digest_json(condition)
+            record["ablation_match_id"] = match_id
+            if case.label in ablations[match_id]:
+                raise ValueError(f"Duplicate Experiment F cell {case.label} for {match_id}")
+            signature = None
+            if problem is not None:
+                matched_config = replace(config, identity_weight=0., expression_weight=0.)
+                signature = digest_json(problem.fit_identity | {
+                    "configuration": matched_config.to_dict(),
+                    "coefficient_regularization": matched_config.coefficient_regularization(),
+                })
+            ablations[match_id][case.label] = signature
+        manifest.append(record)
+    for match_id, cells in ablations.items():
+        if (set(cells) != set(EXPERIMENT_F_CELLS) or cells["F00"] is None or cells["F00"] != cells["F10"]
+                or cells["F01"] is not None or cells["F11"] is not None):
+            raise ValueError(f"Experiment F inputs, initialization or solver settings differ for {match_id}")
     counts = {"case_rows": len(manifest), "unique_planned_fits": len(unique),
               "deferred_held_out_fit_rows": sum(training is not None for _, _, training in plans),
               "equivalent_fit_rows": sum(item["reused_fit"] for item in manifest),
@@ -1030,7 +1068,8 @@ def _native_plan(model, cases, definitions, args, provenance):
               "reused_diagnostic_rows": sum(item["reused_diagnostics"] for item in manifest),
               "timing_repetitions": numbered_repetitions,
               "missing_requirements": [case.blocked_reason for case, _, _ in plans if case.blocked_reason]}
-    return plans, {"format": _NATIVE_FORMAT, "source": provenance, "counts": counts, "cases": manifest}
+    return plans, {"format": _NATIVE_FORMAT, "source": provenance, "model_asset_sha256": model.metadata["asset_sha256"],
+                   "counts": counts, "cases": manifest}
 
 
 _NATIVE_FIT_FILES = ("result.json", "parameters.npz", "inputs.json", "measurements.npz", "performance.json")
@@ -1052,8 +1091,9 @@ def _persist_native_fit(output, model, problem, log):
                 f"RMS {item.reprojection.rms_px:.8g} px, elapsed {item.elapsed_seconds:.3f}s")
 
         def trial(item):
+            method = f" {item.step_kind}" if item.step_kind is not None else ""
             log(f"  trial {item.trial}, iteration {item.stage_iteration}, damping {item.damping:.8g}, "
-                f"{item.reason}, gain {item.acceptance_ratio}")
+                f"{item.reason}{method}, gain {item.acceptance_ratio}")
 
         result = fit_identity(model, problem.observations, problem.config, initial=problem.initialization,
             correspondences=problem.definition, progress=iteration, trial_progress=trial, profile=profile)
@@ -1129,7 +1169,7 @@ def _native_spectrum_artifact(output, model, problem, fit, fit_id, at, log):
 def _native_evaluation_artifact(output, model, problem, fit, fit_id, definitions):
     refs = {name: definitions[name] for name in ("oracle620", "oracle2048")}
     visibility = problem.case.visibility == "fixed_surface" or problem.case.evaluate_visibility
-    identity = {"fit_id": fit_id, "metrics_format": "personalab-native-recovery-metrics-v1", "visibility": visibility,
+    identity = {"fit_id": fit_id, "metrics_format": "personalab-native-recovery-metrics-v2", "visibility": visibility,
         "references": {key: digest_json(definition.to_record()) for key, definition in refs.items()}}
     identifier = digest_json(identity)
     path = output / "evaluation" / identifier
@@ -1147,6 +1187,9 @@ def _native_evaluation_artifact(output, model, problem, fit, fit_id, definitions
                 full = observation["full_mesh_reprojection"]
                 if full["valid_count"] + full["excluded_count"] != model.head.num_vertices:
                     raise ValueError("Full-mesh evaluation did not enumerate the official vertex count")
+    metrics["anatomical_validity"] = anatomical_validity_record(
+        ground_truth=True, initial=fit.initial is not None, final=fit.final is not None,
+    )
     with publish_directory(path, completion="receipt.json") as stage:
         write_json(stage / "metrics.json", metrics)
         publish_receipt(stage, identity, ("metrics.json",))
@@ -1177,7 +1220,7 @@ def _run_native_plan(args, model, plans, plan, definitions):
     archive_status = None
     manifest = {"format": _NATIVE_FORMAT, "status": "running", "exit_code": None, "active": None,
                 "archive": None, "source": plan["source"], "cases": []}
-    for case, _, training in plans:
+    for planned, (case, _, training) in zip(plan["cases"], plans, strict=True):
         stages = {"fit": {"status": "not_run"}, "evaluation": {"status": "not_run"}}
         if training is not None:
             stages["training"] = {"status": "not_run"}
@@ -1185,7 +1228,8 @@ def _run_native_plan(args, model, plans, plan, definitions):
             stages.update({f"observability:{at}": {"status": "not_run"} for at in case.at})
         if case.warmup:
             stages["linearization_equivalence"] = {"status": "not_run"}
-        manifest["cases"].append({"configuration": asdict(case), "status": "not_run", "stages": stages})
+        manifest["cases"].append({"configuration": asdict(case), "status": "not_run", "stages": stages,
+                                  "ablation_match_id": planned.get("ablation_match_id")})
     resume = args.native_action == "resume"
     with exclusive_study(output, resume=resume):
         plan_path = output / "plan.json"
@@ -1240,6 +1284,7 @@ def _run_native_plan(args, model, plans, plan, definitions):
                     if case.blocked_reason:
                         entry.update(status="blocked_missing_authority", reason=case.blocked_reason)
                         checkpoint()
+                        log(f"  blocked: {case.blocked_reason}")
                         continue
                     entry["status"] = "running"
                     if training is not None:
@@ -1268,10 +1313,15 @@ def _run_native_plan(args, model, plans, plan, definitions):
                             output, model, problem, fit, identifier))
                     stage(index, "evaluation", lambda: _native_evaluation_artifact(
                         output, model, problem, fit, identifier, definitions))
-                    entry["status"] = "completed"
+                    entry["status"] = "fit_failed" if fit.status in FAILED_STATUSES else "completed"
                     checkpoint()
                 if args.native_study == "smoke" and any(row.get("fit_status") != "converged" for row in manifest["cases"]):
                     manifest.update(status="smoke_failed", exit_code=1)
+                elif any(row["ablation_match_id"] and row["status"] != "blocked_missing_authority"
+                         and row.get("fit_status") != "converged" for row in manifest["cases"]):
+                    manifest.update(status="ablation_failed", exit_code=1)
+                elif any(row["status"] == "blocked_missing_authority" for row in manifest["cases"]):
+                    manifest.update(status="completed_with_blocked_cases", exit_code=0)
                 else:
                     manifest.update(status="completed", exit_code=0)
         except StudyInterrupted as error:
@@ -1406,6 +1456,10 @@ def main(argv=None):
     parser.add_argument("--native-jacobian", choices=("rows", "columns"), default="columns")
     parser.add_argument("--native-differentiation-batch", type=int, default=32)
     parser.add_argument("--native-row-compression", action="store_true")
+    parser.add_argument("--native-rank-aware", action="store_true",
+                        help="use rank-aware FP64 convergence diagnostics and a safeguarded undamped data step")
+    parser.add_argument("--native-rank-rtol", type=float,
+                        help="explicit relative solver rank cutoff for --native-rank-aware")
     parser.add_argument("--native-repetitions", type=int)
     parser.add_argument("--native-archive", type=Path)
     parser.add_argument("--native-validation-logs", type=Path)
@@ -1445,6 +1499,11 @@ def main(argv=None):
     parser.add_argument("--historical-report", type=Path, help="the original count-study-v2.json")
     parser.add_argument("--worker", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if (args.native_rank_aware or args.native_rank_rtol is not None) and (
+            args.protocol != "native-recovery" or args.native_action not in ("plan", "run", "resume")):
+        parser.error("Native rank-aware options apply to native-recovery plan, run and resume")
+    if args.native_rank_rtol is not None and not args.native_rank_aware:
+        parser.error("--native-rank-rtol requires --native-rank-aware")
     if args.worker:
         job = read_json(args.worker)
         if job.get(SCALABILITY_STUDY):

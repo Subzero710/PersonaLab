@@ -162,9 +162,16 @@ def resolve_selection(model, config: FitConfig) -> ParameterSelection:
         raise ValueError("Training the complete expression basis requires positive regularization or explicit FP64 square-root LM")
     for kind, regions in (("identity", gnm_utils.identity_regions_indices(head)),
                           ("expression", expression_regions)):
-        unknown_regions = set(dict(getattr(config, f"{kind}_region_weights"))) - set(regions)
+        overrides = dict(getattr(config, f"{kind}_region_weights"))
+        unknown_regions = overrides.keys() - regions.keys()
         if unknown_regions:
             raise ValueError(f"Unknown native {kind} regularization regions: {sorted(unknown_regions)}")
+        covered = set()
+        for name in overrides:
+            members = set(regions[name])
+            if covered.intersection(members):
+                raise ValueError(f"Overlapping native {kind} regularization regions at {name!r}")
+            covered.update(members)
     requested_joints = config.train_joints
     if requested_joints is None:
         requested_joints = ("head",) if config.train_head else ()

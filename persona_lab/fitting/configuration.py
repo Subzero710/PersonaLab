@@ -11,6 +11,12 @@ CAMERA_MODELS = ("weak-perspective", "perspective")
 FOCAL_MODES = ("fixed", "shared", "per-observation")
 SOLVERS = ("adam", "levenberg-marquardt")
 DEFAULT_SOLVER = "levenberg-marquardt"
+GNM_FITTING_REPORT = "https://arxiv.org/html/2607.23687v3#S4.SS2"
+ANATOMY_UNAVAILABLE = (
+    "GNM Head v3.0 has no released fitting definitions for eyelid and eyeball, dental, "
+    "gum or tongue contact. The report and its cited method do not supply GNM-specific "
+    "contact masks, posed collision geometry, permitted contact conventions or residual weights."
+)
 
 # These low-order components cover the mouth and eyelid/brow motions
 # independently probed by the existing benchmark, with room for nearby modes.
@@ -108,6 +114,8 @@ class LevenbergMarquardtConfig:
     # selects reverse-over-reverse AD columns for native FP64 square-root LM.
     jacobian_columns: int | None = None
     row_compression: bool = False
+    rank_aware: bool = False
+    rank_relative_tolerance: float | None = None
 
     @property
     def uses_square_root(self):
@@ -128,6 +136,15 @@ class LevenbergMarquardtConfig:
                 raise ValueError("Jacobian columns require explicit native FP64 square-root LM")
         if type(self.row_compression) is not bool or (self.row_compression and not self.fp64_square_root):
             raise ValueError("QR row compression requires explicit native FP64 square-root LM")
+        if type(self.rank_aware) is not bool or (self.rank_aware and not self.fp64_square_root):
+            raise ValueError("Rank-aware fitting requires explicit FP64 square-root LM")
+        if self.rank_aware and self.native_step_tolerance is None and self.scaled_step_tolerance is None:
+            raise ValueError("Rank-aware fitting requires a native or scaled displacement tolerance")
+        if self.rank_relative_tolerance is not None:
+            tolerance = finite_number(self.rank_relative_tolerance, "Rank relative tolerance")
+            if not self.rank_aware or not 0 < tolerance < 1:
+                raise ValueError("A rank relative tolerance in (0, 1) requires rank-aware fitting")
+            object.__setattr__(self, "rank_relative_tolerance", tolerance)
         for name in ("max_trials", "jacobian_rows"):
             _integer(getattr(self, name), name, 1)
         for name in (
@@ -187,8 +204,15 @@ class FitConfig:
     retain_failed_state: bool = False
     identity_region_weights: tuple[tuple[str, float], ...] = ()
     expression_region_weights: tuple[tuple[str, float], ...] = ()
+    anatomical_constraints: tuple[tuple[str, float], ...] = ()
 
     def __post_init__(self):
+        constraints = self.anatomical_constraints
+        if not isinstance(constraints, (Mapping, tuple, list)):
+            raise ValueError("anatomical_constraints requires a mapping or a list of name and strength pairs")
+        if constraints:
+            raise ValueError(f"Unsupported anatomical constraints {constraints!r}. {ANATOMY_UNAVAILABLE}")
+        object.__setattr__(self, "anatomical_constraints", ())
         if self.solver not in SOLVERS or not isinstance(self.lm, LevenbergMarquardtConfig):
             raise ValueError("Select a supported solver and a LevenbergMarquardtConfig")
         if self.lm.fp64_square_root and self.solver != "levenberg-marquardt":
@@ -262,6 +286,11 @@ class FitConfig:
                 continue
             if finite_number(value, name) < 0:
                 raise ValueError(f"{name} must be nonnegative")
+        if self.lm.rank_aware and (
+            any(getattr(self, f"{group}_weight") for group in GROUPS)
+            or any(weight for _, weight in (*self.identity_region_weights, *self.expression_region_weights))
+        ):
+            raise ValueError("Rank-aware fitting requires a data-only objective with zero regularization strengths")
         if self.expression_limit is not None and finite_number(self.expression_limit, "expression_limit") <= 0:
             raise ValueError("expression_limit must be positive or null for unbounded fitting")
         if finite_number(self.perspective_focal_per_short_edge, "perspective_focal_per_short_edge") <= 0:
@@ -278,9 +307,30 @@ class FitConfig:
             raise ValueError("Stages require unique names and a positive iteration budget")
         object.__setattr__(self, "stages", stages)
 
+    def coefficient_regularization(self):
+        """Describe the native-coordinate L2 term recorded with new fits."""
+        return {
+            "definition": "weighted_mean_of_squared_native_coefficients",
+            "center": 0.0,
+            "population_covariance": None,
+            "identity": {
+                "strength": self.identity_weight,
+                "region_overrides": dict(self.identity_region_weights),
+                "denominator": "selected_identity_count",
+            },
+            "expression": {
+                "strength": self.expression_weight,
+                "region_overrides": dict(self.expression_region_weights),
+                "denominator": "observation_count_times_selected_expression_count",
+            },
+            "reference_for_l2_form": GNM_FITTING_REPORT,
+        }
+
     def to_dict(self):
         """Keep the established fixed-focal configuration representation."""
         options = asdict(self)
+        if not self.anatomical_constraints:
+            del options["anatomical_constraints"]
         if self.train_joints is None:
             del options["train_joints"]
         if not self.retain_failed_state:
@@ -291,6 +341,10 @@ class FitConfig:
                 del options[field_name]
         if not self.lm.row_compression:
             del options["lm"]["row_compression"]
+        if not self.lm.rank_aware:
+            del options["lm"]["rank_aware"]
+        if self.lm.rank_relative_tolerance is None:
+            del options["lm"]["rank_relative_tolerance"]
         if self.lm.jacobian_columns is None:
             del options["lm"]["jacobian_columns"]
         if self.lm.fp32_forward == "projection":

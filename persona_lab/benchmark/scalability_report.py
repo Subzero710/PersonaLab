@@ -534,5 +534,51 @@ def native_recovery_report(directory):
                 "median": median(measured), "standard_deviation": float(np.std(measured))} if measured else None
         aggregates[key] = {"independent_repeats": len(repeats), "measurements": statistics,
                            "warmups": warmups[key]}
+    ablations = defaultdict(dict)
+    for index, planned in enumerate(plan["cases"]):
+        match_id = planned.get("ablation_match_id")
+        if match_id is None:
+            continue
+        options = planned["configuration"]
+        executions = [attempt["cases"][index] for attempt in attempts]
+        cell = {
+            "configuration": options,
+            "coefficient_regularization": planned["coefficient_regularization"],
+            "anatomical_constraints": planned["anatomical_constraints"],
+            "fit_id": planned["fit_id"],
+            "attempt_statuses": [item["status"] for item in executions],
+            "comparison_metrics": None,
+        }
+        for execution in executions:
+            evaluation = execution["stages"]["evaluation"]
+            if evaluation["status"] != "completed":
+                continue
+            evaluated = read_json(directory / "evaluation" / evaluation["id"] / "metrics.json")
+            cell["evaluation_id"] = evaluation["id"]
+            cell["observability"] = {at: execution["stages"][f"observability:{at}"] for at in options["at"]}
+            final = evaluated["final"]
+            fit = fits[cell["fit_id"]]
+            cell["fit_status"] = fit["status"]
+            if final is not None:
+                cell["comparison_metrics"] = {
+                    "identity_rmse": final["identity"]["global"]["rmse"],
+                    "expression_rmse": final["expression"]["global"]["rmse"],
+                    "neutral_mesh_rms_mm": final["neutral_geometry"]["full"]["rms_mm"],
+                    "maximum_posed_vertex_error_mm": max(
+                        view["posed_geometry"]["full"]["max_mm"] for view in final["observations"]),
+                    "training_rms_px": fit["reprojection"]["overall"]["rms_px"],
+                    "fit_seconds": fit["performance"]["seconds"]["total_case_seconds"],
+                }
+            break
+        ablations[match_id][options["label"]] = cell
+    comparisons = {}
+    for match_id, cells in ablations.items():
+        base, regularized = (cells[label] for label in ("F00", "F10"))
+        differences = None
+        if all(cell.get("fit_status") == "converged" and cell["comparison_metrics"] is not None
+               for cell in (base, regularized)):
+            differences = {name: value - base["comparison_metrics"][name]
+                           for name, value in regularized["comparison_metrics"].items()}
+        comparisons[match_id] = {"cells": cells, "F10_minus_F00": differences}
     return {"format": plan["format"], "plan": plan, "attempts": attempts,
-            "fits": fits, "performance": aggregates}
+            "fits": fits, "performance": aggregates, "experiment_f": comparisons}

@@ -29,9 +29,37 @@ The historical limit of 3 remains the default in existing fitting
 configurations. Optional identity_region_weights and expression_region_weights
 override the scalar prior strength at the selected coordinates of named
 metadata groups. The denominator remains the total number of coordinates in
-the corresponding optimization block. These weights define a quadratic
-penalty and carry no interpretation as an official statistical population
-prior. Set all four fitting weights to zero for a data-only fitting objective.
+the corresponding optimization block. Multiple named overrides covering a
+common coefficient are rejected. Set all four fitting weights to zero and
+omit region overrides for a data-only objective.
+
+For N observations with P selected identity and Q selected expression
+coordinates, the identity loss is sum_i(w_i * identity_i²) / P and the
+expression loss is sum_v sum_j(w_j * expression_vj²) / (N * Q). An empty
+selection contributes zero. Each residual uses the square root of its
+coefficient's strength divided by the block size. Identity rows occur once
+per subject. Expression rows belong to individual views, with the full
+dataset size in each denominator. Observation batching does not affect
+either term. Duplicating equally weighted observations preserves the data
+and mean expression contributions and leaves the shared identity term
+unchanged. Individual views contribute data in proportion to their eligible
+weight, and expression regularization gives each view the same weight.
+Pose and root translation, when selected, are regularized separately around
+their initialization. The camera penalty is applied to camera offsets in
+the fitted chart. Focal coordinates have zero penalty.
+
+The historical strengths 1e-6 and 2e-5 are PersonaLab settings. The
+[GNM Head report §4.2, Eq. (6)](https://arxiv.org/html/2607.23687v3#S4.SS2)
+documents coefficient L2 in its fitting objective. The public Head release
+does not specify native population covariance, the original fitting
+normalization, or the original fitting strengths. PersonaLab records its
+numerical L2 definition and never scales the already native bases again.
+
+Use an empty anatomical_constraints mapping in FitConfig or the fitting CLI
+JSON to explicitly disable the anatomy term. A nonempty request fails
+configuration validation. The objective reports anatomy as zero when no
+constraint is enabled. The validity record reports unsupported, with null
+violation metrics for available states.
 
 The data objective uses the squared raster residual divided by the squared
 short edge of its image. Observation weights are divided by the total weight
@@ -52,6 +80,67 @@ point and aspect are fixed in the perspective chart. Root translation is
 fixed when cameras are estimated. All camera errors are reported in the
 declared chart or in named physical units. SO(3) pose errors use the shortest
 relative rotation angle.
+
+## Rank-aware FP64 convergence
+
+Set lm.rank_aware to true in FitConfig or pass --native-rank-aware to the
+native study's plan, run or resume command. This mode requires an explicit
+displacement tolerance, FP64 square-root LM and a data-only objective with
+zero strengths. L2 studies can use the regular FP64 configuration.
+
+Let J be the weighted data Jacobian in the current free native chart. The
+existing diagonal scale D maps an equilibrated step y to the native step
+δ = D y. Within the shared block and each local block, a column's squared
+norm is floored at the block maximum squared norm times diagonal_floor,
+with a lower bound of FP64 epsilon squared. D is the reciprocal square
+root. The damped step minimizes ‖r + J D y‖² + λ‖y‖². Damping operates on
+the increment and the trial objective uses the original residual.
+
+The rank check takes an SVD of each free equilibrated local block Bᵢ and
+eliminates its retained left space from the shared block Aᵢ and residual.
+QR accumulates the projected shared rows. An SVD on that reduced shared
+factor gives a shared particular solution a₀ and a shared null basis Z.
+For a given a, the least-squares local step of minimum norm is
+bᵢ(a) = −Bᵢ⁺(rᵢ + Aᵢa). The coupled null directions have shared part Z
+and local parts −Bᵢ⁺AᵢZ. An orthogonal projection through a thin QR of
+these directions removes the coupled null from [a₀, b₁(a₀), …].
+The result is the joint minimum-equilibrated-norm increment for the
+resolved block system. This metric concerns the step from the current
+point. The production algorithm factors per-view rows, a shared factor
+and a skinny coupled-null basis. [LAPACK least-squares reference](https://netlib.org/lapack/lug/node27.html)
+
+The default solver relative cutoff is FP64 epsilon times the larger of
+the original number of rows and free columns in the factor. Local factors
+use their largest singular value as reference. The shared factor uses the
+unprojected equilibrated shared Frobenius norm to account for rounding
+during local projection. An explicit lm.rank_relative_tolerance or
+--native-rank-rtol overrides the relative rule. Ranks, nullities, reference
+norms, cutoffs and retained condition numbers are recorded per block.
+These cutoffs govern the numerical step. Existing scientific rank
+thresholds continue to apply to the native observation-only spectrum.
+
+The projected gradient and the configured displacement checks must both
+pass. The minimum-damping probe is measured on its observable component,
+and the undamped minimum-displacement correction must independently be
+small. This second check exposes resolvable directions whose step is
+strongly attenuated by damping. A significant undamped correction is
+eligible for the first trial after the gradient check. The same rounded,
+bound-constrained step, predicted reduction and actual data objective
+determine acceptance. A rejected candidate consumes one trial. The
+ordinary positive-damping schedule controls the remaining trials.
+An explicitly measured FP64 rounding stop, budget exhaustion and failed
+trials have different termination records from observable stationarity.
+
+Trial and probe diagnostics report total, observable and numerical-null
+displacements. The orthogonal split is in y coordinates. Native norms are
+computed after applying D and are therefore generally nonorthogonal.
+The weak-block norm measures retained local and reduced-shared components
+whose singular values are at most √minimum_damping. Those components
+remain eligible for the step. The data residual change uses the original
+linearization and the actual rounded step. An accepted or rejected trial
+reports the evaluated objective reduction when available. The minimum-
+damping probe has its own objective evaluation record. The unrounded
+undamped correction records linearized quantities before the trial.
 
 ## Observability
 
@@ -78,7 +167,16 @@ projection onto the retained right singular vectors. The remaining error
 forms the numerical-nullspace component. The squared norms, orthogonality
 and residual sensitivity are evaluated in the native chart at the named
 state. Joint finite perturbations use the same nonlinear production residual.
-Neither convergence nor local rank establishes real-world recovery accuracy.
+Joint scope reports the prior diagonal and the spectrum of data plus prior
+rows separately. It uses the data spectrum's reference scale when positive
+and measures prior sensitivity on the data null space and weakest retained
+direction at 1e-8. The observation-only spectrum and its cutoffs remain the
+source of image-based rank and error decomposition.
+In rank-aware runs, the explicitly selected joint diagnostic includes the
+equilibrated data spectrum and divides the error coordinates by D before
+projecting in that metric. The per-stage convergence factors additionally
+account for the active bound mask. A stationary fit can have unresolved
+anatomy wherever the data have a numerical null space.
 
 ## Measurements and evaluation
 
@@ -130,15 +228,43 @@ source and numeric configuration to verified hashes. Resume verifies its
 original source, inputs and plan, retains earlier attempt manifests, and
 reuses only compatible completed calculations. Fit, diagnosis and evaluation
 statuses remain independently readable. Signals terminate the active study.
-The report and package actions read saved outputs. Result archives omit model
-weights and include a checksum manifest. Runs use explicit destinations.
+The report and package actions read saved outputs. Native study packaging
+requires a new .tar.gz path. It verifies the TAR entries, gzip integrity and
+SHA256SUMS before publishing. Result archives omit model weights. Runs use
+explicit destinations.
 
-Experiment F records an unavailable constrained comparison. The available
-GNM source specifies geometry, groups and deformation, with no released
-optimizer-ready contact pairs, permitted contact definitions, orientation or
-closure requirements, residual construction or margins. The component has
-no configured anatomical penalty. Synthetic generation is a numerical
-protocol and does not assert a verified anatomical population distribution.
+Experiment F is a configured study. Use a JSON object with one
+experiment_f field containing matrix (pilot or full), identity_weight and
+expression_weight. Supply seed 42 for the pilot or seeds 42, 43 and 44 for
+the full matrix. The pilot exercises complete Oracle620 with known perspective
+cameras and physically visible Facepoints620 with estimated perspective
+cameras. The full matrix crosses all three dense representations, both
+visibility protocols, both perspective camera modes and all three seeds.
+Each condition uses three observations and declares these four cells.
+
+| Cell | Native coefficient L2 | Anatomical constraints | Execution |
+| --- | --- | --- | --- |
+| F00 | Disabled | Disabled | Supported |
+| F10 | Explicit strengths | Disabled | Supported |
+| F01 | Disabled | Requested | Blocked by missing official resources |
+| F11 | Explicit strengths | Requested | Blocked by missing official resources |
+
+The plan checks that both runnable cells have identical input hashes,
+initialization and effective solver settings after accounting for the two
+strengths. The report publishes geometry and coefficient deltas for
+converged pairs and retains blocked and failed cells. The mandatory matrix
+retains the original experiment identifiers and conditions. Its constrained
+row records the missing authority. F uses the existing numerical generator,
+whose sampling protocol makes no statement about human population
+statistics or synthetic anatomical validity.
+
+The paper cites [Wood et al., ECCV 2022 supplement §2](https://www.ecva.net/papers/eccv_2022/papers_ECCV/papers/136730162-supp.pdf)
+for skin versus fixed eye spheres and dental hulls. The current public
+GNM Head geometry and group release does not establish the collision-specific
+vertex masks, posed reference geometry or valid-contact conventions for
+that model. The report's tongue convex hull discussion lacks a reproducible
+GNM fitting definition. Optimizer collision residuals and physical violation
+metrics are unsupported for eye, dental, gum, oral and tongue contacts.
 
 ## Authenticated Facepoints
 
@@ -153,7 +279,8 @@ published 620-slot order. The uncertainty sidecar remains a separate
 measurement. It does not set weights automatically.
 
 The output includes a neutral mesh, numerical fit status and optional
-projection overlays with region reprojection summaries. Explicit
+projection overlays with region reprojection summaries. The result includes
+the anatomical validity status independent of reprojection. Explicit
 --initialization-repetition seeds publish separate fit records and report
 coefficient and neutral-mesh variability relative to the primary fit.
 The authenticated

@@ -16,7 +16,10 @@ from .losses import evaluate_objective
 from .monitoring import FitMeasurements, OptimizationUpdate, backend_failure, finite_norm, peak_rss_bytes
 from .observations import prepare_observations
 from .parameters import PARAMETER_GROUPS, FitInitialization, FittingParameters, resolve_selection, validate_model
-from .results import FAILED_STATUSES, FitResult, FitState, Iteration, StageBoundary, StageDiagnostics, StageSummary
+from .results import (
+    FAILED_STATUSES, FitResult, FitState, Iteration, StageBoundary, StageDiagnostics, StageSummary,
+    anatomical_validity_record,
+)
 
 
 def _gradient_norms(active):
@@ -291,6 +294,8 @@ def _fit_identity(model, observations, config, initial, progress, trace_stages, 
         history=tuple(history), stages=tuple(stages), status=status, reason=reason,
         runtime={
             **dense_provenance,
+            "coefficient_regularization": config.coefficient_regularization(),
+            "anatomical_validity": anatomical_validity_record(initial=True, final=final is not None),
             "python": platform.python_version(), "numpy": np.__version__,
             "torch": str(torch.__version__), "initialization_seconds": initialization_seconds,
             "optimization_seconds": elapsed - initialization_seconds, "total_seconds": elapsed,

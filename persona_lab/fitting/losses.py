@@ -20,6 +20,7 @@ class LossValues:
     expression: float
     pose: float
     camera: float
+    anatomy: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)

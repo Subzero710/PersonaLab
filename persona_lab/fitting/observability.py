@@ -13,7 +13,7 @@ from gnm.shape import gnm_utils
 from .configuration import GROUPS
 from .initialization import initialize
 from .losses import lm_dtype
-from .levenberg_marquardt import StageCoordinates, observation_jacobian, observation_residual
+from .levenberg_marquardt import StageCoordinates, observation_jacobian, observation_residual, regularization_blocks
 from .monitoring import measure_operation
 from .batched_jacobian import batch_jacobian
 from .observations import prepare_observations
@@ -304,11 +304,14 @@ def identity_observability(model, observations, config, *, initial=None, fit=Non
     layout = StageCoordinates.from_parameters(parameters, GROUPS)
     base = parameters.values()
     position = layout.pack(base, model.reference, len(data))
+    region_weights = parameters.region_weights.get("identity")
+    prior_diagonal = (config.identity_weight / width if region_weights is None
+                      else (region_weights.to(lm_dtype(config)) / width).tolist())
     if config.focal_mode != "fixed":
         result = {
             "state": at, "observation_ids": list(data.ids), "identity_names": list(selection.identity),
             "identity_parameter_count": width, "relative_tolerance": rtol, "absolute_tolerance": atol,
-            "identity_prior_jtj_diagonal": config.identity_weight / width, "focal_mode": config.focal_mode,
+            "identity_prior_jtj_diagonal": prior_diagonal, "focal_mode": config.focal_mode,
         } | _focal_observability(data, parameters, layout, base, position, width, rtol, atol, stage_groups, operations)
         if stage_groups:
             result["joint_parameter_groups"] = list(GROUPS)
@@ -338,7 +341,7 @@ def identity_observability(model, observations, config, *, initial=None, fit=Non
         "state": at, "observation_ids": list(data.ids), "identity_names": list(selection.identity),
         "identity_parameter_count": width, "relative_tolerance": rtol,
         "absolute_tolerance": atol, "absolute_threshold": threshold,
-        "identity_prior_jtj_diagonal": config.identity_weight / width,
+        "identity_prior_jtj_diagonal": prior_diagonal,
         **{
             name: _spectrum(matrix, values, threshold)
             for name, matrix, values in zip(names, compressed, singular_values, strict=True)
@@ -456,6 +459,40 @@ def _scope_groups(native_names, selected, regions):
             for group, members in regions.items()}
 
 
+def _joint_regularization(joined, joint, right, slopes, delta, operations):
+    """Measure prior sensitivity in the data SVD basis without changing that basis."""
+    diagonal = torch.cat((slopes.identity, slopes.local.flatten()))
+    columns = torch.nonzero(diagonal, as_tuple=True)[0]
+    if not columns.numel():
+        return {"status": "disabled", "prior_rows": 0, "combined_spectrum": "same_as_data_only"}
+
+    rank = joint["thresholds"]["1e-08"]["rank"]
+    null = right[rank:]
+    prior = joined.new_zeros((columns.numel(), joined.shape[1]))
+    prior[torch.arange(columns.numel(), device=joined.device), columns] = diagonal[columns]
+    combined, _ = native_spectrum(
+        torch.cat((joined, prior)), joint["matrix_dimensions"][0] + len(prior),
+        reference=joint["reference_scale"] or None, operations=operations,
+    )
+    diagnostics = {
+        "status": "evaluated",
+        "prior_rows": len(prior),
+        "prior_jacobian_diagonal_in_joint_order": diagonal.tolist(),
+        "data_basis_relative_cutoff": 1e-8,
+        "prior_nullspace_sensitivity_frobenius": float(torch.linalg.vector_norm(null * diagonal)),
+        "prior_weakest_observable_sensitivity": float(torch.linalg.vector_norm(right[rank - 1] * diagonal))
+        if rank else None,
+        "combined_spectrum": combined,
+    }
+    if delta is not None:
+        null_error = null.mT @ (null @ delta)
+        diagnostics["prior_sensitivity_to_recovery_error"] = {
+            "observable_part_l2": float(torch.linalg.vector_norm(diagonal * (delta - null_error))),
+            "nullspace_part_l2": float(torch.linalg.vector_norm(diagonal * null_error)),
+        }
+    return diagnostics
+
+
 def _tensor_snapshot(model, value):
     return TensorState(*(model.tensor(getattr(value, name)) for name in ARRAY_FIELDS),
                        tuple(copy_camera(camera, device=model.reference.device) for camera in value.cameras))
@@ -499,7 +536,7 @@ def native_observability(model, observations, fit, *, at, scope, correspondences
 
 def _native_observability(model, observations, fit, at, scope, correspondences, truth, hypothetical,
                           joint_parameter_limit, perturbation, operations, progress):
-    from .schur import BlockVector
+    from .schur import BlockVector, _scale
 
     config = fit.config
     validate_model(model)
@@ -647,6 +684,23 @@ def _native_observability(model, observations, fit, at, scope, correspondences, 
         flat = None if delta is None else torch.cat((delta.identity, delta.local.flatten()))
         joint, right = native_spectrum(joined, rows, groups=joint_groups, delta=flat, operations=operations)
         result["joint"] = joint
+        if config.lm.rank_aware:
+            diagonal = joined.square().sum(0)
+            floor = config.lm.diagonal_floor
+            scales = torch.cat((_scale(diagonal[:shared], floor),
+                                _scale(diagonal[shared:].reshape(len(data), local), floor).flatten()))
+            equilibrated, _ = native_spectrum(
+                joined * scales, rows, groups=joint_groups,
+                delta=None if flat is None else flat / scales, operations=operations,
+            )
+            result["joint_equilibrated_data"] = {
+                "coordinate_system": "equilibrated_data_coordinates_without_bound_mask",
+                "native_to_equilibrated": "divide by column scales",
+                "column_scales_in_joint_order": scales.tolist(),
+                "spectrum": equilibrated,
+            }
+        _, slopes = regularization_blocks(parameters, layout, position)
+        result["joint_objective_regularization"] = _joint_regularization(joined, joint, right, slopes, flat, operations)
         expr_columns = [shared + i * local + j for i in range(len(data)) for j in expression]
         identity_expression = [*range(width), *expr_columns]
         keep = set(identity_expression)

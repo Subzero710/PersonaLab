@@ -1,16 +1,40 @@
 """Scientific artifact identity, resume integrity and signal boundaries."""
 
+from collections import Counter
 import hashlib
 import signal
 import subprocess
 import sys
-from zipfile import ZipFile
+import tarfile
+from types import SimpleNamespace
 
 import pytest
 
+from persona_lab.benchmark.configuration import native_cases
 from persona_lab.benchmark.storage import (
     exclusive_study, package_study, publish_directory, publish_receipt, verify_receipt, write_json_atomic,
 )
+
+
+@pytest.mark.parametrize("matrix,seeds,count", [("pilot", (42,), 2), ("full", (42, 43, 44), 36)])
+def test_experiment_f_matrix_is_matched_and_exposes_blocked_cases(tmp_path, matrix, seeds, count):
+    case_file = tmp_path / "cases.json"
+    write_json_atomic(case_file, {"experiment_f": {
+        "matrix": matrix, "identity_weight": 1e-6, "expression_weight": 2e-5,
+    }})
+    args = SimpleNamespace(native_study="configured", native_cases=case_file, seeds=seeds,
+                           native_jacobian="columns", native_differentiation_batch=32)
+    rows = native_cases(args)
+    assert Counter(row.label for row in rows) == dict.fromkeys(("F00", "F10", "F01", "F11"), count)
+    match = Counter((row.seed, row.representation, row.visibility, row.camera) for row in rows)
+    assert len(match) == count and set(match.values()) == {4}
+    assert all(bool(row.blocked_reason) == (row.label in ("F01", "F11")) for row in rows)
+    assert all(bool(row.fit_options) == (row.label in ("F10", "F11")) for row in rows)
+    assert all(row.views == 3 and row.variables == "joint" and row.jacobian == "columns" and row.experiment_f
+               for row in rows)
+    write_json_atomic(case_file, {"experiment_f": {"matrix": matrix, "identity_weight": 1e-6}})
+    with pytest.raises(ValueError, match="identity_weight and expression_weight"):
+        native_cases(args)
 
 
 def test_calculation_identity_and_archive_have_verifiable_contents(tmp_path):
@@ -31,13 +55,15 @@ def test_calculation_identity_and_archive_have_verifiable_contents(tmp_path):
         verify_receipt(fit, identity, ("result.json",))
         with pytest.raises(ValueError, match="Incompatible calculation identity"):
             verify_receipt(fit, identity | {"observations": ["b", "a"]}, ("result.json",))
-        archive_path = tmp_path / "result.zip"
+        with pytest.raises(ValueError, match=r"\.tar\.gz"):
+            package_study(study, tmp_path / "result.zip")
+        archive_path = tmp_path / "result.tar.gz"
         package_study(study, archive_path)
-    with ZipFile(archive_path) as archive:
-        for line in archive.read("SHA256SUMS").decode().splitlines():
+    with tarfile.open(archive_path, "r:gz") as archive:
+        for line in archive.extractfile("SHA256SUMS").read().decode().splitlines():
             sha, name = line.split("  ", 1)
-            assert hashlib.sha256(archive.read(name)).hexdigest() == sha
-        assert "study/.study-lock" not in archive.namelist()
+            assert hashlib.sha256(archive.extractfile(name).read()).hexdigest() == sha
+        assert "study/.study-lock" not in archive.getnames()
     write_json_atomic(fit / "result.json", {"fit_status": "changed"})
     with pytest.raises(ValueError, match="Damaged calculation artifact"):
         verify_receipt(fit, identity, ("result.json",))

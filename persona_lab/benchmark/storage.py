@@ -1,12 +1,15 @@
 """JSON and numeric archive integrity for benchmark datasets and predictions."""
 
 from contextlib import contextmanager
+import gzip
 import hashlib
+from io import BytesIO
 import json
 import os
 from pathlib import Path
+import tarfile
 import tempfile
-from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
+from zipfile import BadZipFile
 
 import numpy as np
 
@@ -179,8 +182,10 @@ def exclusive_study(directory, *, resume):
 
 
 def package_study(directory, destination, *, extra_logs=None):
-    """Export stable study artifacts to a new ZIP with hashes of the archived bytes."""
+    """Export stable study artifacts to a new TAR.GZ with verified member hashes."""
     directory, destination = Path(directory).resolve(), Path(destination).resolve()
+    if not destination.name.endswith(".tar.gz"):
+        raise ValueError("A study archive must use the .tar.gz extension")
     if not directory.is_dir() or destination == directory or directory in destination.parents:
         raise ValueError("The result archive must be outside the existing study directory")
     if destination.exists():
@@ -194,8 +199,8 @@ def package_study(directory, destination, *, extra_logs=None):
         roots.append((log_dir, Path("validation")))
     with tempfile.TemporaryDirectory(prefix=f".{destination.name}-", dir=destination.parent) as tmp:
         path = Path(tmp) / destination.name
-        checksums = []
-        with ZipFile(path, "x", compression=ZIP_DEFLATED) as archive:
+        checksums = {}
+        with tarfile.open(path, "x:gz") as archive:
             for root, prefix in roots:
                 for source in sorted(root.rglob("*")):
                     relative = source.relative_to(root)
@@ -205,11 +210,31 @@ def package_study(directory, destination, *, extra_logs=None):
                     if source.suffix not in extensions:
                         continue
                     name = (prefix / relative).as_posix()
-                    checksum = hashlib.sha256()
-                    with source.open("rb") as incoming, archive.open(name, "w", force_zip64=True) as outgoing:
-                        for data in iter(lambda: incoming.read(1024 * 1024), b""):
-                            checksum.update(data)
-                            outgoing.write(data)
-                    checksums.append(f"{checksum.hexdigest()}  {name}\n")
-            archive.writestr("SHA256SUMS", "".join(checksums))
+                    if any(character in name for character in ("\n", "\r", "\\")):
+                        raise ValueError("Study archive paths must be representable in SHA256SUMS")
+                    checksums[name] = file_digest(source)
+                    archive.add(source, arcname=name, recursive=False)
+            manifest = "".join(f"{digest}  {name}\n" for name, digest in checksums.items()).encode("utf-8")
+            entry = tarfile.TarInfo("SHA256SUMS")
+            entry.size = len(manifest)
+            archive.addfile(entry, BytesIO(manifest))
+        with gzip.open(path, "rb") as stream, tarfile.open(fileobj=stream, mode="r:") as archive:
+            for name, expected in checksums.items():
+                member = archive.next()
+                if member is None or member.name != name or not member.isfile():
+                    raise ValueError(f"Missing or invalid study archive entry: {name}")
+                with archive.extractfile(member) as contents:
+                    if hashlib.file_digest(contents, "sha256").hexdigest() != expected:
+                        raise ValueError(f"Damaged study archive entry: {name}")
+            member = archive.next()
+            if member is None or member.name != "SHA256SUMS" or not member.isfile():
+                raise ValueError("Missing study archive checksum manifest")
+            with archive.extractfile(member) as contents:
+                if contents.read() != manifest:
+                    raise ValueError("Damaged study archive checksum manifest")
+            if archive.next() is not None:
+                raise ValueError("Unexpected entries after the study archive checksum manifest")
+            # Read past the TAR end marker so gzip verifies its CRC and size.
+            while stream.read(1024 * 1024):
+                pass
         os.link(path, destination)

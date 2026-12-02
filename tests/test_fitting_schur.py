@@ -1,15 +1,20 @@
 """Compare production block algebra to small dense systems."""
 
+import json
 from types import SimpleNamespace
 
 import pytest
 import torch
 
-from persona_lab.fitting.configuration import LevenbergMarquardtConfig
+from persona_lab.fitting import levenberg_marquardt
+from persona_lab.fitting.configuration import FitConfig, LevenbergMarquardtConfig, Stage
 from persona_lab.fitting.levenberg_marquardt import StageCoordinates, _trial_step, bound_mask
-from persona_lab.fitting.monitoring import OperationTimings
+from persona_lab.fitting.losses import LossValues
+from persona_lab.fitting.monitoring import FitMeasurements, OperationTimings, optimization_record
 from persona_lab.fitting.parameters import ParameterValues
+from persona_lab.fitting.results import _decode_optimization
 from persona_lab.fitting.schur import BlockVector, NormalBlocks, column_scales, damped_schur_step
+from persona_lab.fitting.square_root import SquareRootBlocks
 
 
 def _problem(p, q, *, rank_deficient=False):
@@ -134,3 +139,86 @@ def test_bound_mask_only_freezes_outward_expression_directions():
     gradient = identity.new_tensor([[1, -1, 1, -1, 2, -3]])
     mask = bound_mask(BlockVector(identity, local), BlockVector(identity, gradient), slice(0, 5), 1.0)
     assert mask.tolist() == [[True, False, False, True, False, False]]
+
+
+@pytest.mark.parametrize("mode", ["legacy", "rank_aware", "rejected", "rounding"])
+def test_observable_displacement_guards_fp64_stationarity(monkeypatch, mode):
+    reference = torch.empty(0, dtype=torch.float64)
+    design = reference.new_tensor([[1., 1., 0.], [0., 1e-7, 0.]])
+    origin = reference.new_tensor([2e16, 2e16, 3.] if mode == "rounding" else [0., 0., 3.])
+    target = reference.new_tensor([0., 1e-9])
+    stage = Stage("joint", 2, ("identity",), .01)
+    options = LevenbergMarquardtConfig(
+        fp64_square_root=True, rank_aware=mode != "legacy", native_step_tolerance=1e-7,
+        scaled_gradient_tolerance=1e-12, initial_damping=1e-8, max_trials=1,
+    )
+    config = FitConfig(lm=options, stages=(stage,), identity_weight=0., expression_weight=0.)
+    values = ParameterValues(origin.clone(), None, None, None, None)
+    parameters = SimpleNamespace(
+        identity=values.identity,
+        config=config,
+        values=lambda: values,
+        focal_factors=lambda: None,
+    )
+
+    class Data:
+        counts = torch.tensor([1])
+
+        def __len__(self):
+            return 1
+
+    def residual(coordinates):
+        displacement = coordinates - origin
+        r = design @ displacement - target
+        if mode == "rejected":
+            r = r + reference.new_tensor([1., 0.]) * (1000. * displacement[1] ** 2)
+        return r
+
+    def linearize(data, parameters, layout, position):
+        return SquareRootBlocks.create(design[None], residual(position.identity)[None], 3, 1)
+
+    measurements = FitMeasurements(torch.device("cpu"))
+    def evaluate(*args, candidate, **kwargs):
+        loss = float(residual(candidate.identity).square().sum())
+        return LossValues(loss, loss, 0., 0., 0., 0.), None
+
+    monkeypatch.setattr(levenberg_marquardt, "square_root_blocks", linearize)
+    monkeypatch.setattr(measurements, "evaluate", evaluate)
+    loss = float(target.square().sum())
+    initial = measurements.initial_objective = LossValues(loss, loss, 0., 0., 0., 0.)
+    final, _, status, reason = levenberg_marquardt.fit_stage(
+        SimpleNamespace(reference=reference), Data(), parameters, stage, stage.groups,
+        initial, None, measurements, lambda *args: None,
+    )
+    first = measurements.linearizations[0]
+    assert first.scaled_gradient_norm < options.scaled_gradient_tolerance
+    assert first.minimum_damping_probe_native_norm < options.native_step_tolerance
+    if mode == "legacy":
+        assert status == "converged" and not measurements.trials
+        return
+    assert first.rank_aware["nullity"] == 1
+    correction = first.rank_aware["undamped_correction"]
+    assert correction["observable_native_l2"] > .01
+    assert correction["linearized_observation_l2"] == pytest.approx(1e-9, rel=1e-12, abs=0.)
+    if mode == "rounding":
+        assert status == "stopped" and "rounding" in reason and not measurements.trials
+    else:
+        trial, = measurements.trials
+        assert trial.step_kind == "rank_aware_undamped" and trial.damping == 0.
+        assert trial.predicted_reduction == pytest.approx(initial.total, rel=1e-12, abs=0.)
+        if mode == "rank_aware":
+            assert trial.accepted and status == "converged" and "null space" in reason
+            assert trial.actual_reduction == pytest.approx(trial.predicted_reduction, rel=1e-12, abs=0.)
+            assert trial.displacement["numerical_null_native_l2"] < 1e-14
+            assert final.total < 1e-30
+            torch.testing.assert_close(parameters.identity, reference.new_tensor([-.01, .01, 3.]))
+        else:
+            assert not trial.accepted and trial.actual_reduction < 0 and status == "no_acceptable_step"
+            assert final.total == initial.total
+    assert parameters.identity[-1] == origin[-1]
+    record = json.loads(json.dumps(optimization_record(measurements.diagnostics()), allow_nan=False))
+    decoded = _decode_optimization(record, config, 1, legacy=False)
+    assert decoded.linearizations[0].rank_aware == first.rank_aware
+    assert decoded.trials == tuple(measurements.trials)
+    if mode != "rank_aware":
+        assert torch.equal(parameters.identity, origin)

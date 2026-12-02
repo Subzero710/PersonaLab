@@ -335,6 +335,7 @@ def resolve_config(scenario="F", **overrides):
 
 
 NATIVE_REPRESENTATIONS = ("dfl68", "facepoints620", "oracle620", "oracle2048")
+EXPERIMENT_F_CELLS = ("F00", "F10", "F01", "F11")
 
 
 @dataclass(frozen=True, slots=True)
@@ -369,6 +370,7 @@ class NativeCase:
     repetition: int | None = None
     warmup: bool = False
     blocked_reason: str | None = None
+    experiment_f: bool = False
 
     def __post_init__(self):
         if not self.label or not isinstance(self.label, str) or self.representation not in NATIVE_REPRESENTATIONS:
@@ -401,6 +403,8 @@ class NativeCase:
             raise ValueError("Repetition identifiers must be nonnegative integers")
         if type(self.warmup) is not bool or (self.warmup and self.repetition is None):
             raise ValueError("A warm-up requires an explicitly identified timing repetition")
+        if type(self.experiment_f) is not bool or (self.experiment_f and self.label not in EXPERIMENT_F_CELLS):
+            raise ValueError("Experiment F rows require an F00, F10, F01 or F11 label")
         if not isinstance(self.noise, ImageNoise):
             raise ValueError("Native cases require an observation corruption configuration")
         if not isinstance(self.initialization_seeds, dict) or set(self.initialization_seeds) - {"identity", "expression", "pose", "camera"}:
@@ -411,7 +415,7 @@ class NativeCase:
         if not isinstance(self.fit_options, dict) or set(self.fit_options) - {
                 "identity_weight", "expression_weight", "pose_weight", "camera_weight",
                 "identity_region_weights", "expression_region_weights", "expression_limit", "pose_initializer",
-                "train_identity", "train_expression", "fixed_identity", "fixed_expression"}:
+                "train_identity", "train_expression", "fixed_identity", "fixed_expression", "anatomical_constraints"}:
             raise ValueError("Native case fit_options use explicit coefficient, prior, bound or initialization settings")
         if self.variables != "joint" and set(self.fit_options) & {"train_identity", "train_expression", "fixed_identity", "fixed_expression"}:
             raise ValueError("Known-nuisance and held-out definitions fix their fitting coordinate sets")
@@ -434,10 +438,45 @@ class NativeCase:
 
 
 _NATIVE_DENSE = ("facepoints620", "oracle620", "oracle2048")
-_ANATOMY_BLOCKER = "The accessible GNM release defines geometry and groups but no optimizer-ready collision pairs, surface orientation, permitted contacts, margins or residuals."
+
+
+def _experiment_f_cases(record, seeds, jacobian, differentiation_batch):
+    from ..fitting.configuration import ANATOMY_UNAVAILABLE
+
+    if not isinstance(record, dict) or set(record) != {"matrix", "identity_weight", "expression_weight"}:
+        raise ValueError("Experiment F requires matrix, identity_weight and expression_weight")
+    strengths = {name: finite_number(record[name], name) for name in ("identity_weight", "expression_weight")}
+    if min(strengths.values()) < 0 or not any(strengths.values()):
+        raise ValueError("Experiment F requires nonnegative L2 strengths, with at least one positive")
+    if record["matrix"] == "pilot" and tuple(seeds) == (42,):
+        conditions = (
+            ("oracle620", "oracle", "known-perspective"),
+            ("facepoints620", "fixed_surface", "estimated-perspective"),
+        )
+    elif record["matrix"] == "full" and set(seeds) == {42, 43, 44}:
+        conditions = tuple(
+            (representation, visibility, camera)
+            for representation in _NATIVE_DENSE
+            for visibility in ("oracle", "fixed_surface")
+            for camera in ("known-perspective", "estimated-perspective")
+        )
+    else:
+        raise ValueError("Experiment F requires matrix pilot with seed 42 or matrix full with seeds 42, 43 and 44")
+    return tuple(
+        NativeCase(
+            cell, representation, seed, camera=camera, visibility=visibility,
+            fit_options=strengths.copy() if cell in ("F10", "F11") else {},
+            blocked_reason=ANATOMY_UNAVAILABLE if cell in ("F01", "F11") else None,
+            jacobian=jacobian, differentiation_batch=differentiation_batch, experiment_f=True,
+        )
+        for seed in seeds
+        for representation, visibility, camera in conditions
+        for cell in EXPERIMENT_F_CELLS
+    )
 
 
 def native_cases(args):
+    from ..fitting.configuration import ANATOMY_UNAVAILABLE
     from .scalability_cases import native_scalability_cases
     from .storage import read_json
 
@@ -448,9 +487,15 @@ def native_cases(args):
         if args.native_cases is None:
             raise ValueError("A configured native study requires --native-cases")
         record = read_json(args.native_cases)
+        if set(record) == {"experiment_f"}:
+            return _experiment_f_cases(record["experiment_f"], seeds, args.native_jacobian,
+                                       args.native_differentiation_batch)
         if set(record) != {"cases"} or not isinstance(record["cases"], list) or not record["cases"]:
-            raise ValueError("The native case file requires a nonempty cases list")
-        return tuple(NativeCase.from_dict(row) for row in record["cases"])
+            raise ValueError("The native case file requires a nonempty cases list or an experiment_f configuration")
+        cases = tuple(NativeCase.from_dict(row) for row in record["cases"])
+        if any(case.experiment_f for case in cases):
+            raise ValueError("Use experiment_f configuration to declare the matched F00 through F11 cases")
+        return cases
     if args.native_cases is not None:
         raise ValueError("--native-cases applies only to a configured study")
     study = args.native_study
@@ -523,7 +568,7 @@ def native_cases(args):
             raise ValueError("The mandatory scientific study requires multiple seeds")
         out.extend(native_scalability_cases(seeds, pilot=False, jacobian=args.native_jacobian,
                                             differentiation_batch=args.native_differentiation_batch))
-        add("F:constrained", "oracle2048", seeds[0], blocked_reason=_ANATOMY_BLOCKER)
+        add("F:constrained", "oracle2048", seeds[0], blocked_reason=ANATOMY_UNAVAILABLE)
     if not out:
         raise ValueError("Select an explicit native study")
     return tuple(out)

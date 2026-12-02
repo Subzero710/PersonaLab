@@ -336,7 +336,7 @@ def _run(args):
     if args.facepoints_native:
         runtime["native_observations"] = {
             "measured_visibility_status": "unavailable" if all(o.visibility is None for o in observations) else "supplied",
-            "anatomical_constraints_status": "unavailable",
+            "anatomical_constraints_status": runtime["anatomical_validity"]["status"],
             "requested_initialization_repetitions": args.initialization_repetition,
         }
         runtime["cuda_peak_reserved_bytes"] = torch.cuda.max_memory_reserved(device) if device.type == "cuda" else None

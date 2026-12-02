@@ -1,7 +1,15 @@
 """Dense least-squares oracles for V7 staged, regularized square-root QR."""
+from dataclasses import replace
+from types import SimpleNamespace
+
 import pytest
 import torch
 
+from persona_lab.fitting.configuration import FitConfig, LevenbergMarquardtConfig
+from persona_lab.fitting.levenberg_marquardt import StageCoordinates, regularization_blocks
+from persona_lab.fitting.losses import regularization_residual
+from persona_lab.fitting.observability import _joint_regularization, native_spectrum
+from persona_lab.fitting import parameters as fitting_parameters
 from persona_lab.fitting.schur import BlockVector
 from persona_lab.fitting.square_root import SquareRootBlocks, compress_observation_rows, square_root_step
 
@@ -55,3 +63,83 @@ def test_regularized_qr_matches_dense(device, p, q, batch, compression):
     reduction = float(target.square().sum() - (target + matrix @ actual).square().sum())
     assert reduction > 0
     assert system.predicted_reduction(step) == pytest.approx(reduction, rel=1e-11, abs=1e-11)
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda:0"])
+def test_native_l2_residual_gradient_and_view_accounting(device):
+    if device.startswith("cuda") and not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    config = FitConfig(identity_weight=0.8, expression_weight=0.3,
+                       lm=LevenbergMarquardtConfig(fp64_square_root=True))
+    identity = torch.tensor([0.5, -1.5], device=device, dtype=torch.float64, requires_grad=True)
+    expression = identity.new_tensor([[0.2, -0.3], [0.1, 0.5]], requires_grad=True)
+    weights = identity.new_tensor([0.8, 0.0])
+    parameters = SimpleNamespace(config=config, identity=identity, expression=expression,
+                                 region_weights={"identity": weights}, penalty_delta=lambda name, value, *_: value)
+    layout = StageCoordinates(True, ("expression",), (2,))
+    residual, slopes = regularization_blocks(parameters, layout, BlockVector(identity, expression))
+    torch.testing.assert_close(residual.identity.square().sum(), identity.new_tensor(0.1))
+    torch.testing.assert_close(residual.local.square().sum(), identity.new_tensor(0.02925))
+    gradient = torch.autograd.grad(residual.identity.square().sum() + residual.local.square().sum(),
+                                   (identity, expression))
+    torch.testing.assert_close(gradient[0], identity.new_tensor([0.4, 0.0]), rtol=1e-14, atol=1e-15)
+    torch.testing.assert_close(gradient[1], 0.15 * expression, rtol=1e-14, atol=1e-15)
+    torch.testing.assert_close(slopes.identity, identity.new_tensor([0.4, 0.0]).sqrt())
+    torch.testing.assert_close(slopes.local, torch.full_like(expression, 0.075 ** 0.5))
+    jacobian = torch.autograd.functional.jacobian(
+        lambda value: regularization_residual(parameters, "expression", value)[0].flatten(), expression,
+    ).flatten(1)
+    torch.testing.assert_close(jacobian, torch.eye(4, device=device, dtype=torch.float64) * 0.075 ** 0.5)
+
+    split = torch.cat([regularization_residual(parameters, "expression", expression[i:i + 1], i, i + 1)[0]
+                       for i in range(len(expression))])
+    torch.testing.assert_close(split, residual.local, rtol=0, atol=0)
+    parameters.expression = expression.repeat(2, 1)
+    repeated, _ = regularization_blocks(parameters, layout, BlockVector(identity, parameters.expression))
+    torch.testing.assert_close(repeated.identity, residual.identity, rtol=0, atol=0)
+    torch.testing.assert_close(repeated.local.square().sum(), residual.local.square().sum())
+    parameters.config = replace(config, identity_weight=0., expression_weight=0.)
+    parameters.region_weights = {}
+    zero, slopes = regularization_blocks(parameters, layout, BlockVector(identity, parameters.expression))
+    assert not any(torch.count_nonzero(block) for block in (zero.identity, zero.local, slopes.identity, slopes.local))
+
+
+def test_regularization_reports_data_nullspace_without_increasing_data_rank():
+    data = torch.tensor([[2., 0., 0.], [0., 1., 0.]], dtype=torch.float64)
+    data_spectrum, right = native_spectrum(data, 2)
+    slopes = BlockVector(data.new_tensor([0.]), data.new_tensor([[0., 0.5]]))
+    diagnostic = _joint_regularization(data, data_spectrum, right, slopes, data.new_tensor([1., 2., 3.]), None)
+    assert data_spectrum["thresholds"]["1e-08"]["rank"] == 2
+    assert diagnostic["combined_spectrum"]["thresholds"]["1e-08"]["rank"] == 3
+    assert diagnostic["prior_nullspace_sensitivity_frobenius"] == 0.5
+    assert diagnostic["prior_weakest_observable_sensitivity"] == 0.0
+    assert diagnostic["prior_sensitivity_to_recovery_error"] == {
+        "observable_part_l2": 0.0, "nullspace_part_l2": 1.5,
+    }
+
+
+@pytest.mark.parametrize("bad", [-1., float("nan"), float("inf")])
+def test_invalid_native_regularization_settings_fail(bad):
+    with pytest.raises(ValueError):
+        FitConfig(identity_weight=bad)
+    with pytest.raises(ValueError):
+        FitConfig(expression_region_weights={"tongue": bad})
+
+
+def test_native_anatomy_is_explicitly_disabled_or_rejected():
+    disabled = FitConfig.from_dict({"anatomical_constraints": {}})
+    assert disabled.anatomical_constraints == ()
+    assert FitConfig.from_dict(disabled.to_dict()) == disabled
+    for strength in (1., 0.):
+        with pytest.raises(ValueError, match="Unsupported anatomical constraints"):
+            FitConfig.from_dict({"anatomical_constraints": {"eyelid_eyeball": strength}})
+
+
+def test_overlapping_native_region_overrides_fail(monkeypatch):
+    groups = fitting_parameters.gnm_utils
+    monkeypatch.setattr(groups, "identity_regions_indices", lambda _: {"head": [0], "alias": [0]})
+    monkeypatch.setattr(groups, "expression_regions_indices", lambda _: {})
+    head = SimpleNamespace(identity_names=("head_000",), expression_names=("pupils_000",), expression_dim=1)
+    config = FitConfig(train_expression=(), identity_region_weights={"head": 0.1, "alias": 0.2})
+    with pytest.raises(ValueError, match="Overlapping native identity regularization regions"):
+        fitting_parameters.resolve_selection(SimpleNamespace(head=head), config)

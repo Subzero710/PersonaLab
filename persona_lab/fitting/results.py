@@ -14,7 +14,7 @@ from ..benchmark.storage import (
 )
 from ..camera import Camera, PerspectiveCamera
 from ..correspondences import DFL_LANDMARK_COUNT
-from .configuration import FitConfig
+from .configuration import ANATOMY_UNAVAILABLE, GNM_FITTING_REPORT, FitConfig
 from .initialization import InitializationChoice
 from .losses import LossValues, PixelStatistics, Reprojection
 from .monitoring import AcceptedState, Linearization, OptimizationDiagnostics, OptimizationUpdate, Trial, optimization_record
@@ -27,6 +27,17 @@ FOCAL_SCHEMA_VERSION = 4
 FAILED_STATUSES = ("failed", "numerical_failure", "no_acceptable_step")
 STATUSES = ("budget_exhausted", "converged", "stopped", *FAILED_STATUSES)
 ARRAY_FIELDS = ("identity", "expression", "rotations", "translation")
+
+
+def anatomical_validity_record(**states):
+    return {
+        "status": "unsupported",
+        "source": GNM_FITTING_REPORT,
+        "reason": ANATOMY_UNAVAILABLE,
+        "enabled_constraints": [],
+        "states": {name: {"status": "unsupported" if available else "state_unavailable", "metrics": None}
+                   for name, available in states.items()},
+    }
 
 
 @dataclass(frozen=True, slots=True)
@@ -243,6 +254,13 @@ def _fields(cls, value, *, legacy=False, optional=()):
     return value
 
 
+def _decode_losses(value):
+    options = _fields(LossValues, value, optional=("anatomy",))
+    if type(options["anatomy"]) not in (int, float) or options["anatomy"] != 0:
+        raise ValueError("A fit without supported anatomical constraints must have zero anatomical loss")
+    return LossValues(**options)
+
+
 def _reprojection_dimensions(runtime, version):
     """Versions 1–4 are legacy DFL results; version 5 declares dense provenance."""
     if not isinstance(runtime, dict):
@@ -340,7 +358,7 @@ def _decode_optimization(record, config, count, *, legacy):
     for name in ("initial_objective", "final_objective"):
         value = options[name]
         if value is not None:
-            options[name] = LossValues(**_fields(LossValues, value))
+            options[name] = _decode_losses(value)
     updates = []
     for item in options["updates"]:
         entry = dict(_fields(OptimizationUpdate, item, legacy=legacy, optional=("focal_factors",)))
@@ -354,11 +372,12 @@ def _decode_optimization(record, config, count, *, legacy):
         elif factors is not None:
             raise ValueError("Fixed-focal optimization cannot contain a focal trajectory")
         updates.append(OptimizationUpdate(**entry))
-    trials = tuple(Trial(**_fields(Trial, item, legacy=legacy, optional=("focal_step_norms",)))
+    trials = tuple(Trial(**_fields(Trial, item, legacy=legacy,
+                                  optional=("focal_step_norms", "step_kind", "displacement")))
                    for item in options["trials"])
     linearizations = tuple(
         Linearization(**_fields(Linearization, item, optional=(
-            "focal_gradient_norms", "minimum_damping_probe_focal_norms",
+            "focal_gradient_norms", "minimum_damping_probe_focal_norms", "rank_aware",
         ))) for item in options["linearizations"]
     )
     names = {stage.name for stage in config.stages}
@@ -496,7 +515,7 @@ def _load_result(path, model):
     history = []
     for item in manifest["history"]:
         entry = _fields(Iteration, item).copy()
-        entry["losses"] = LossValues(**_fields(LossValues, entry["losses"]))
+        entry["losses"] = _decode_losses(entry["losses"])
         entry["reprojection"] = PixelStatistics(**_fields(PixelStatistics, entry["reprojection"]))
         if "dense_observations" in manifest["runtime"]:
             _validate_pixel_statistics(entry["reprojection"], len(ids) * slots, len(ids) * mapped)
