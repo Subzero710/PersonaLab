@@ -1,6 +1,7 @@
 """Independent numerical checks of the PersonaLab camera and image conventions."""
 
 from dataclasses import replace
+from fractions import Fraction
 from math import pi
 
 from gnm.shape.visualization import camera_conversions
@@ -9,7 +10,8 @@ import pytest
 from scipy.spatial.transform import Rotation
 import torch
 
-from persona_lab.camera import PerspectiveCamera, WeakPerspectiveCamera, camera_position, project, world_to_camera
+from persona_lab.camera import (PerspectiveCamera, WeakPerspectiveCamera, camera_position, project,
+                                raster_residual_roundoff, world_to_camera)
 from persona_lab.coordinates import (
     ImageSize,
     aligned_to_source,
@@ -254,3 +256,36 @@ def test_exact_pinhole_scale_translation_and_focal_depth_sensitivity():
     expected = (xyz[:, :2] / (xyz[:, 2:] + .032)) * focal * 1.05 + center
     torch.testing.assert_close(project(points, shifted), expected, rtol=0, atol=2e-8)
     assert float((project(points, shifted) - project(points, perspective)).abs().max()) > .1
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA unavailable"))])
+def test_fp64_raster_roundoff_matches_exact_stored_operand_reference(device):
+    # Fraction is an exact rational reference to the stored binary64 inputs.
+    # Test cancellation, rounding to an unchanged raster, and exact operations.
+    product = torch.tensor([3 * 2.**-54, 2.**-54, -3 * 2.**-54, 1., -1e-4, 17.],
+                           dtype=torch.float64, device=device)
+    offset = torch.tensor([1., 1., 1., 512., 512., 0.], dtype=torch.float64, device=device)
+    observed = torch.tensor([1., 1., 1., 512., 512., 1.], dtype=torch.float64, device=device)
+    pixels = product + offset
+    native, compensated, addition, subtraction = raster_residual_roundoff(pixels, product, offset, observed)
+    for a, b, o, p, r, c, e1, e2 in zip(*(v.cpu().tolist() for v in
+            (product, offset, observed, pixels, native, compensated, addition, subtraction)), strict=True):
+        exact = Fraction.from_float(a) + Fraction.from_float(b) - Fraction.from_float(o)
+        assert Fraction.from_float(e1) == Fraction.from_float(a) + Fraction.from_float(b) - Fraction.from_float(p)
+        assert Fraction.from_float(e2) == Fraction.from_float(p) - Fraction.from_float(o) - Fraction.from_float(r)
+        assert abs(Fraction.from_float(c) - exact) <= abs(Fraction.from_float(r) - exact)
+    assert native[1] == 0 and compensated[1] != 0
+
+
+@pytest.mark.parametrize("camera", ["perspective", "weak"])
+def test_projection_raster_terms_preserve_native_pixels(camera):
+    points = tensor([[.2, -.4, 2.], [1., 1., 3.]])
+    if camera == "perspective":
+        camera = perspective()
+    else:
+        camera = WeakPerspectiveCamera(ImageSize(100, 80), tensor([0., 0., 0.]), tensor([49.5, 39.5]), tensor(120.))
+    pixels, product, offset = project(points, camera, raster_terms=True)
+    assert torch.equal(pixels, project(points, camera))
+    assert torch.equal(product + offset, pixels)
+    assert offset.shape == pixels.shape

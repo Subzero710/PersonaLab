@@ -99,3 +99,21 @@ except StudyInterrupted as error:
         if process.poll() is None:
             process.kill()
             process.communicate(timeout=15)
+
+
+def test_empty_study_rejected_and_failed_fit_evidence_preserved(tmp_path):
+    study = tmp_path / "study"
+    study.mkdir()
+    archive_path = tmp_path / "empty.tar.gz"
+    with pytest.raises(ValueError, match="No finalized study evidence"):
+        package_study(study, archive_path)
+    assert not archive_path.exists()
+    write_json_atomic(study / "manifest.json", {"exit_code": 1, "status": "smoke_failed"})
+    write_json_atomic(study / "result.json", {"status": "no_acceptable_step", "final": [1., 2.]})
+    archive_path = tmp_path / "failed.tar.gz"
+    package_study(study, archive_path)
+    with tarfile.open(archive_path, "r:gz") as archive:
+        assert "study/result.json" in archive.getnames()
+        import json
+        assert json.load(archive.extractfile("study/manifest.json"))["exit_code"] == 1
+        assert json.load(archive.extractfile("study/result.json"))["status"] == "no_acceptable_step"

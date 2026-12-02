@@ -11,7 +11,8 @@ import torch
 from .precise_projection import perspective_residual
 from .parameters import InvalidGeometry
 from . import precision_geometry as pg
-from .losses import _landmark_residuals, project_landmark_batches
+from .losses import _landmark_residuals, _weighted, project_landmark_batches
+from ..camera import raster_residual_roundoff
 from .jacobian_columns import independent_column_jacobian
 from .monitoring import measure_operation
 
@@ -69,8 +70,8 @@ def fp32_geometry_batch(parameters, start, stop, values):
     return rotated, camera, landmarks
 
 
-def residual_fp64_batch(data, parameters, start, stop, values, *, operations=None):
-    """Native GNM sparse forward and standard projection, wholly in FP64."""
+def _project_fp64_batch(data, parameters, start, stop, values, *, operations=None, raster_terms=False):
+    """The native FP64 forward, shared by residuals and numerical diagnostics."""
     if not parameters.config.lm.fp64_square_root:
         raise ValueError("Select the FP64 square-root protocol explicitly")
     if data.pixels.dtype != torch.float64 or data.pixel_low is not None:
@@ -81,9 +82,55 @@ def residual_fp64_batch(data, parameters, start, stop, values, *, operations=Non
     with measure_operation(operations, "native_geometry"):
         landmarks = parameters.landmark_geometry(*args)
     with measure_operation(operations, "projection"):
-        projected = project_landmark_batches(landmarks, parameters.native_camera_batches(start, stop, values),
-                                             data.ids[start:stop])
+        return project_landmark_batches(landmarks, parameters.native_camera_batches(start, stop, values),
+                                        data.ids[start:stop], raster_terms=raster_terms)
+
+
+def residual_fp64_batch(data, parameters, start, stop, values, *, operations=None):
+    """Native GNM sparse forward and standard projection, wholly in FP64."""
+    projected = _project_fp64_batch(data, parameters, start, stop, values, operations=operations)
     return _landmark_residuals(projected, data, start, stop)
+
+
+@torch.no_grad()
+def fp64_raster_precision(data, parameters, values, *, operations=None):
+    """Re-evaluate both FP64 raster forms; never used for LM acceptance.
+
+    Return uncompressed eligible weighted residuals and the native/compensated
+    objective using the same batching and accumulation as evaluate_objective.
+    Differences measure only the final two raster operations, not the complete
+    nonlinear geometry, projection, Jacobian or objective forward error.
+    """
+    native_rows, compensated_rows = [], []
+    native_loss = data.pixels.new_zeros(())
+    compensated_loss = torch.zeros_like(native_loss)
+    addition_energy, subtraction_energy = torch.zeros_like(native_loss), torch.zeros_like(native_loss)
+    batch = parameters.config.batch_size
+    for start in range(0, len(data), batch):
+        stop = min(start + batch, len(data))
+        terms = _project_fp64_batch(data, parameters, start, stop, values.batch(start, stop),
+                                    operations=operations, raster_terms=True)
+        indices = data.gnm_indices[start:stop, :, None].expand(-1, -1, 2)
+        mask = data.eligible[start:stop, :, None]
+        operands = [term.gather(1, indices).masked_fill(~mask, 0) for term in terms]
+        observed = data.pixels[start:stop].masked_fill(~mask, 0)
+        residuals = raster_residual_roundoff(*operands, observed)
+        edge = data.short_edges[start:stop, None, None]
+        native, compensated, addition, subtraction = (
+            _weighted(residual / edge, data, start, stop, dtype=torch.float64) for residual in residuals
+        )
+        native_rows.append(native)
+        compensated_rows.append(compensated)
+        addition_energy = addition_energy + addition.square().sum()
+        subtraction_energy = subtraction_energy + subtraction.square().sum()
+        native_loss = native_loss + native.square().sum()
+        compensated_loss = compensated_loss + compensated.square().sum()
+    if not bool(torch.isfinite(native_loss) & torch.isfinite(compensated_loss)
+                & torch.isfinite(addition_energy) & torch.isfinite(subtraction_energy)):
+        raise FloatingPointError("Nonfinite raster diagnostic objective")
+    return (torch.cat(native_rows), torch.cat(compensated_rows),
+            float(native_loss), float(compensated_loss),
+            float(addition_energy.sqrt()), float(subtraction_energy.sqrt()))
 
 
 def residual_fp32_batch(data, parameters, start, stop, values):

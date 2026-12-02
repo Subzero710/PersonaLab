@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from persona_lab.camera import raster_residual_roundoff
 from persona_lab.fitting import levenberg_marquardt
 from persona_lab.fitting.configuration import FitConfig, LevenbergMarquardtConfig, Stage
 from persona_lab.fitting.levenberg_marquardt import StageCoordinates, _trial_step, bound_mask
@@ -184,6 +185,13 @@ def test_observable_displacement_guards_fp64_stationarity(monkeypatch, mode):
 
     monkeypatch.setattr(levenberg_marquardt, "square_root_blocks", linearize)
     monkeypatch.setattr(measurements, "evaluate", evaluate)
+    # This analytic nonlinear fixture has no raster addition. Its diagnostic
+    # reports identical FP64 evaluations, not fabricated resolution evidence.
+    def precision(data, parameters, values, **kwargs):
+        r = residual(values.identity)
+        loss = float(r.square().sum())
+        return r, r, loss, loss, 0., 0.
+    monkeypatch.setattr(levenberg_marquardt, "fp64_raster_precision", precision)
     loss = float(target.square().sum())
     initial = measurements.initial_objective = LossValues(loss, loss, 0., 0., 0., 0.)
     final, _, status, reason = levenberg_marquardt.fit_stage(
@@ -215,6 +223,7 @@ def test_observable_displacement_guards_fp64_stationarity(monkeypatch, mode):
         else:
             assert not trial.accepted and trial.actual_reduction < 0 and status == "no_acceptable_step"
             assert final.total == initial.total
+            assert not first.rank_aware["precision_evidence"]["precision_limited"]
     assert parameters.identity[-1] == origin[-1]
     record = json.loads(json.dumps(optimization_record(measurements.diagnostics()), allow_nan=False))
     decoded = _decode_optimization(record, config, 1, legacy=False)
@@ -222,3 +231,130 @@ def test_observable_displacement_guards_fp64_stationarity(monkeypatch, mode):
     assert decoded.trials == tuple(measurements.trials)
     if mode != "rank_aware":
         assert torch.equal(parameters.identity, origin)
+
+
+@pytest.mark.parametrize("diagnostics", [False, True])
+def test_rank_factorization_is_deferred_until_stationarity(monkeypatch, diagnostics):
+    reference = torch.empty(0, dtype=torch.float64)
+    stage = Stage("joint", 1, ("identity",), .01)
+    options = LevenbergMarquardtConfig(fp64_square_root=True, rank_aware=True,
+        rank_diagnostics_every_linearization=diagnostics, native_step_tolerance=1e-7,
+        scaled_gradient_tolerance=1e-12)
+    config = FitConfig(lm=options, stages=(stage,), identity_weight=0., expression_weight=0.)
+    values = ParameterValues(reference.new_tensor([0., 0.]), None, None, None, None)
+    parameters = SimpleNamespace(identity=values.identity, config=config, values=lambda: values,
+                                 focal_factors=lambda: None)
+
+    class Data:
+        counts = torch.tensor([1])
+        def __len__(self):
+            return 1
+
+    design = torch.eye(2, dtype=reference.dtype)
+    target = reference.new_tensor([1., 2.])
+    def residual(point):
+        return design @ point - target
+    def linearize(data, parameters, layout, position, *, operations=None):
+        return SquareRootBlocks.create(design[None], residual(position.identity)[None], 2, 1)
+    def evaluate(*args, candidate, **kwargs):
+        loss = float(residual(candidate.identity).square().sum())
+        return LossValues(loss, loss, 0., 0., 0., 0.), None
+    measurements = FitMeasurements(torch.device("cpu"), profile_operations=True)
+    monkeypatch.setattr(levenberg_marquardt, "square_root_blocks", linearize)
+    monkeypatch.setattr(measurements, "evaluate", evaluate)
+    initial = LossValues(5., 5., 0., 0., 0., 0.)
+    final, _, status, _ = levenberg_marquardt.fit_stage(
+        SimpleNamespace(reference=reference), Data(), parameters, stage, stage.groups,
+        initial, None, measurements, lambda *args: None,
+    )
+    assert final.total < initial.total and status == "budget_exhausted"
+    record = measurements.linearizations[0].rank_aware
+    assert record["performed"] is diagnostics
+    assert record["reason"] == ("explicit_diagnostics" if diagnostics else "gradient_not_ready")
+    assert measurements.operations.record()["calls"].get("rank_aware_shared_svd", 0) == int(diagnostics)
+    assert measurements.trials[0].accepted
+    assert FitConfig.from_dict(config.to_dict()) == config
+
+
+def test_rank_aware_raster_precision_limit_is_distinct_from_convergence(monkeypatch):
+    reference = torch.empty(0, dtype=torch.float64)
+    # Two nearly parallel columns, a true numerical null coordinate and a
+    # retained weak direction. The native raster residual is almost orthogonal
+    # to the retained span; its significant native correction is sub-ULP in
+    # observations, unlike the resolvable weak-mode test above.
+    strong = reference.new_tensor([1., -1., 0., 0.])
+    weak = reference.new_tensor([1., 1., -1.75, 0.])
+    design = torch.stack((strong, strong + 1e-11 * weak, torch.zeros_like(strong)), dim=1)
+    h = 2.**-52
+    product0 = h * reference.new_tensor([.9, .9, .6, 0.])
+    offset = torch.ones_like(product0)
+    origin = reference.new_tensor([0., 0., 3.])
+    stage = Stage("joint", 2, ("identity",), .01)
+    options = LevenbergMarquardtConfig(fp64_square_root=True, rank_aware=True,
+        native_step_tolerance=1e-7, scaled_gradient_tolerance=1e-12,
+        initial_damping=1e-8, max_trials=2)
+    config = FitConfig(lm=options, stages=(stage,), identity_weight=0., expression_weight=0.)
+    values = ParameterValues(origin.clone(), None, None, None, None)
+    parameters = SimpleNamespace(identity=values.identity, config=config, values=lambda: values,
+                                 focal_factors=lambda: None)
+
+    class Data:
+        counts = torch.tensor([2])
+        def __len__(self):
+            return 1
+
+    def precision(data, parameters, values, **kwargs):
+        p = product0 + design @ (values.identity - origin)
+        r, c, a, b = raster_residual_roundoff(p + offset, p, offset, offset)
+        return r, c, float(r.square().sum()), float(c.square().sum()), float(a.norm()), float(b.norm())
+    def linearize(data, parameters, layout, position):
+        r = precision(None, None, SimpleNamespace(identity=position.identity))[0]
+        return SquareRootBlocks.create(design[None], r[None], 3, 1)
+    def evaluate(*args, candidate, **kwargs):
+        loss = precision(None, None, candidate)[2]
+        return LossValues(loss, loss, 0., 0., 0., 0.), None
+    measurements = FitMeasurements(torch.device("cpu"))
+    monkeypatch.setattr(levenberg_marquardt, "square_root_blocks", linearize)
+    monkeypatch.setattr(levenberg_marquardt, "fp64_raster_precision", precision)
+    monkeypatch.setattr(measurements, "evaluate", evaluate)
+    loss = precision(None, None, values)[2]
+    initial = LossValues(loss, loss, 0., 0., 0., 0.)
+    final, _, status, reason = levenberg_marquardt.fit_stage(
+        SimpleNamespace(reference=reference), Data(), parameters, stage, stage.groups,
+        initial, None, measurements, lambda *args: None,
+    )
+    rank = measurements.linearizations[0].rank_aware
+    assert rank["rank"] == 2 and rank["nullity"] == 1
+    assert rank["undamped_correction"]["observable_native_l2"] > options.native_step_tolerance
+    assert status == "stopped" and reason.startswith("precision_limited_raster_roundoff:")
+    assert rank["termination_reason_code"] == "precision_limited_raster_roundoff"
+    assert rank["precision_evidence"]["precision_limited"]
+    assert not rank["precision_evidence"]["certified_end_to_end"]
+    assert all(not trial.accepted for trial in measurements.trials)
+    assert torch.equal(parameters.identity, origin) and final == initial
+    records = optimization_record(measurements.diagnostics())
+    decoded = _decode_optimization(json.loads(json.dumps(records, allow_nan=False)), config, 1, legacy=False)
+    assert decoded.linearizations[0].rank_aware == rank
+
+
+@pytest.mark.parametrize("kind", ["resolvable", "nonlinear", "no_roundoff", "replay_mismatch"])
+def test_raster_evidence_rejects_counterexamples(kind):
+    dtype = torch.float64
+    r0 = torch.tensor([1e-16], dtype=dtype)
+    c0 = torch.tensor([1.5e-16], dtype=dtype)
+    r1 = r0.clone()
+    c1 = torch.tensor([.5e-16], dtype=dtype)
+    predicted, actual, motion = 1e-33, 0., 5e-17
+    if kind == "resolvable":
+        motion = 1e-10
+    elif kind == "nonlinear":
+        r1 = c1 = torch.tensor([1e-7], dtype=dtype)
+        actual = float(r0.square().sum() - r1.square().sum())
+    elif kind == "no_roundoff":
+        c0, c1 = r0, r1
+    else:
+        actual = -1.
+    def state(r, c):
+        return r, c, float(r.square().sum()), float(c.square().sum()), 0., 0.
+    evidence = levenberg_marquardt._raster_trial_evidence(state(r0, c0), state(r1, c1), predicted, actual, motion)
+    assert not evidence["unresolved"]

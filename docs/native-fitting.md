@@ -142,6 +142,84 @@ reports the evaluated objective reduction when available. The minimum-
 damping probe has its own objective evaluation record. The unrounded
 undamped correction records linearized quantities before the trial.
 
+### Evaluation-resolution termination and rank cost
+
+By default rank-aware local/shared factorizations run only when the projected
+gradient gate is ready. `lm.rank_diagnostics_every_linearization=true` (study
+flag `--native-rank-diagnostics-every-linearization`) explicitly requests the
+previous per-linearization diagnostics. The rank record states whether the
+factorization ran and why. No stale factors cross an accepted step. Both modes
+use the same damped square-root solve, numerical rank policy and scientific
+observability thresholds.
+
+The native FP64 projection computes a focal-scaled coordinate p and adds the
+principal point c, then subtracts the stored observation o. Under finite normal
+round-to-nearest arithmetic, TwoSum gives the exact rounding remainders e1
+and e2 of these two additions: fl(p+c)+e1=p+c and
+fl(fl(p+c)-o)+e2=fl(p+c)-o. Consequently the exact residual of these stored
+operands equals the native raster residual plus e1+e2. The diagnostic evaluates
+that corrected expression in FP64, normalizes by the short edge, and applies
+the original square-root weights and eligible mask. Neither the trial objective
+nor the differentiated residual is replaced. No alternate precision, model,
+solver or device is selected.
+
+Let eta=||r_native-r_compensated||. This is a measured raster-only discrepancy,
+not a conservative end-to-end bound. Conditional on a true residual bound eta,
+the squared objective lies between max(0,||r||-eta)^2 and (||r||+eta)^2;
+subtracting the candidate interval from the current interval bounds reduction.
+Here those formulas yield empirical intervals only. For fixed J and actual
+step d, the residual perturbation contribution to predicted reduction has
+magnitude at most 2 eta ||Jd|| if eta bounds the perturbation. Stored-factor
+roundoff estimates use gamma_n = n*u/(1-n*u), u=2^-53, and absolute products;
+these do not bound AD, QR, rank-factor or nonlinear geometry error.
+
+At the ordinary rejection limit after a significant undamped trial, the
+precision check replays the original objective and tests the minimum-damping
+probe and every rejected candidate. It requires valid rejection reasons,
+exact agreement of replayed native objectives, positive measured resolution,
+all observed and linearized motion within the combined measured discrepancy,
+and predicted and actual reduction within empirical uncertainty. At least the
+undamped candidate must exhibit a change in the reduction verdict between
+native and compensated arithmetic, beyond the conditional accumulation
+allowance. Otherwise retain `no_acceptable_step`. No accepted trial is
+suppressed. This is an empirical witness of arithmetic sensitivity for the
+tested corrections, not proof of global stationarity or a forward-error
+certificate. A precision stop is `stopped` with machine-readable reason
+`precision_limited_raster_roundoff`; exact parameter rounding has its separate
+reason `precision_limited_parameter_rounding`. Strict convergence and
+rank-deficient observable stationarity retain `converged` with distinct rank
+reason codes. An independent geometric recovery gate remains necessary.
+
+For fixed retained block factors, let C stack B_i^+ A_i, let beta be the
+largest retained local inverse singular value, and let s be the smallest
+retained shared singular value. The idealized equilibrated residual-to-step
+gain is at most beta + sqrt(1+||C||_F^2)/s (omit absent rank terms): solve the
+projected shared problem, apply local pseudoinverses, then orthogonally remove
+the coupled null. Multiplying by max(D) converts this to a conditional native
+gain. The stored-factor estimates and their products with eta are recorded;
+these are not total parameter-recovery error bounds. In particular, scientific
+rank and solver rank do not change with evaluation resolution.
+
+The actual native path accumulates template and identity/expression bases,
+constructs hierarchical joint transforms, performs weighted skinning, gathers
+sparse triangle vertices and barycentrically combines them. The camera applies
+its axis conversion and rotation/translation, divides by depth, scales by focal
+length, adds its principal point, subtracts the observed pixel, normalizes and
+weights the residual before accumulating squares. The synthetic full-mesh
+oracle and sparse fitting paths use different tensor shapes and contractions;
+rounding at any of these operations can differ. The exact AD uses the same
+mathematical residual as LM, not an AD of the rounding map. QR compression
+preserves the least-squares objective in exact arithmetic, not necessarily bit
+for bit. A rigorous end-to-end error bound would need the actual contraction
+and transcendental implementation errors, input uncertainty, depth bounds,
+and AD/QR error bounds on both supported devices. Those are not established
+here. The diagnostic deliberately measures only the final two raster operations.
+
+Native study run/resume with `--native-archive` packages finalized evidence on
+success, numerical failure and interruption. Archive integrity is checked;
+the scientific exit code is recorded separately in the manifest and is not
+replaced by archive success. An empty study cannot be packaged.
+
 ## Observability
 
 Select identity-local for streamed shared-identity and independent view

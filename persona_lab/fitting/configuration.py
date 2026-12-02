@@ -116,6 +116,7 @@ class LevenbergMarquardtConfig:
     row_compression: bool = False
     rank_aware: bool = False
     rank_relative_tolerance: float | None = None
+    rank_diagnostics_every_linearization: bool = False
 
     @property
     def uses_square_root(self):
@@ -140,6 +141,9 @@ class LevenbergMarquardtConfig:
             raise ValueError("Rank-aware fitting requires explicit FP64 square-root LM")
         if self.rank_aware and self.native_step_tolerance is None and self.scaled_step_tolerance is None:
             raise ValueError("Rank-aware fitting requires a native or scaled displacement tolerance")
+        if type(self.rank_diagnostics_every_linearization) is not bool or (
+                self.rank_diagnostics_every_linearization and not self.rank_aware):
+            raise ValueError("Every-linearization rank diagnostics require rank-aware fitting")
         if self.rank_relative_tolerance is not None:
             tolerance = finite_number(self.rank_relative_tolerance, "Rank relative tolerance")
             if not self.rank_aware or not 0 < tolerance < 1:
@@ -343,6 +347,8 @@ class FitConfig:
             del options["lm"]["row_compression"]
         if not self.lm.rank_aware:
             del options["lm"]["rank_aware"]
+        if not self.lm.rank_diagnostics_every_linearization:
+            del options["lm"]["rank_diagnostics_every_linearization"]
         if self.lm.rank_relative_tolerance is None:
             del options["lm"]["rank_relative_tolerance"]
         if self.lm.jacobian_columns is None:

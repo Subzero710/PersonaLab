@@ -60,19 +60,23 @@ def project_landmarks(landmarks, cameras, observation_ids):
     ), observation_ids)
 
 
-def project_landmark_batches(landmarks, batches, observation_ids):
+def project_landmark_batches(landmarks, batches, observation_ids, *, raster_terms=False):
     axes = gnm_to_frontal_axes(landmarks)
     rows = [None] * len(axes)
     for indices, camera_batch in batches:
         try:
-            projected = project(axes if len(indices) == len(axes) else axes[indices], camera_batch)
+            points = axes if len(indices) == len(axes) else axes[indices]
+            projected = project(points, camera_batch, raster_terms=True) if raster_terms else project(points, camera_batch)
         except ValueError as error:
             identifiers = ", ".join(observation_ids[index] for index in indices)
             raise InvalidGeometry(f"Invalid projection in batch [{identifiers}]: {error}") from error
         if len(indices) == len(axes):
             return projected
-        for index, row in zip(indices, projected.unbind(0), strict=True):
+        batch_rows = zip(*(term.unbind(0) for term in projected), strict=True) if raster_terms else projected.unbind(0)
+        for index, row in zip(indices, batch_rows, strict=True):
             rows[index] = row
+    if raster_terms:
+        return tuple(torch.stack(terms) for terms in zip(*rows, strict=True))
     return torch.stack(rows)
 
 

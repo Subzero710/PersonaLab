@@ -198,3 +198,9 @@ def test_rank_aware_config_requires_explicit_data_only_fp64():
         replace(config, identity_region_weights={"eyes": 1e-7})
     assert FitConfig.from_dict(config.to_dict()) == config
     assert "rank_aware" not in FitConfig().to_dict()["lm"]
+
+
+def test_every_linearization_rank_diagnostics_require_rank_aware_opt_in():
+    with pytest.raises(ValueError, match="Every-linearization rank diagnostics"):
+        LevenbergMarquardtConfig(rank_diagnostics_every_linearization=True)
+    assert "rank_diagnostics_every_linearization" not in FitConfig().to_dict()["lm"]

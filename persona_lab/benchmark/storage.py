@@ -214,6 +214,8 @@ def package_study(directory, destination, *, extra_logs=None):
                         raise ValueError("Study archive paths must be representable in SHA256SUMS")
                     checksums[name] = file_digest(source)
                     archive.add(source, arcname=name, recursive=False)
+            if not any(name.startswith("study/") for name in checksums):
+                raise ValueError("No finalized study evidence to archive")
             manifest = "".join(f"{digest}  {name}\n" for name, digest in checksums.items()).encode("utf-8")
             entry = tarfile.TarInfo("SHA256SUMS")
             entry.size = len(manifest)

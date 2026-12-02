@@ -58,6 +58,33 @@ class SquareRootBlocks:
     def observation_change(self, step):
         return self.shared @ step.identity + (self.local @ step.local.unsqueeze(-1)).squeeze(-1)
 
+    def stored_prediction_roundoff_estimate(self, step):
+        """Conditional arithmetic estimate for stored data-only blocks, not AD/QR error.
+
+        The absolute dot products account for cancellation in J delta. The
+        estimates use ordinary FP64, not outward-rounded interval arithmetic.
+        """
+        if self.residual.dtype != torch.float64 or self.prior_slope is not None:
+            raise ValueError("Stored prediction diagnostics require FP64 data-only blocks")
+        u = torch.finfo(self.residual.dtype).eps / 2
+        depth = self.shared.shape[-1] + self.local.shape[-1] + 2
+        gamma = depth * u / (1 - depth * u)
+        error_sq = prediction_error = term_sum = 0.
+        for start in range(0, len(self.residual), self.batch_size):
+            stop = min(start + self.batch_size, len(self.residual))
+            a, b, r = self.shared[start:stop], self.local[start:stop], self.residual[start:stop]
+            local = step.local[start:stop].unsqueeze(-1)
+            delta = a @ step.identity + (b @ local).squeeze(-1)
+            magnitude = a.abs() @ step.identity.abs() + (b.abs() @ local.abs()).squeeze(-1)
+            error = gamma * magnitude
+            error_sq += float(error.square().sum())
+            prediction_error += float((2 * (r + delta).abs() * error + error.square()).sum())
+            term_sum += float((delta.abs() * (2 * r.abs() + delta.abs())).sum())
+        nu = (self.residual.numel() + 4) * u
+        prediction_error += nu / (1 - nu) * term_sum
+        return {"stored_block_observation_roundoff_estimate": math.sqrt(error_sq) if math.isfinite(error_sq) else None,
+                "stored_block_prediction_roundoff_estimate": prediction_error if math.isfinite(prediction_error) else None}
+
     def predicted_reduction(self, step):
         delta = self.observation_change(step)
         reduction = (-delta * (2 * self.residual + delta)).sum()
@@ -271,17 +298,32 @@ def rank_aware_blocks(system, scales, fixed_local, row_counts, *, relative_toler
     # The particular solution already uses each local row space. Remove the
     # coupled shared/local null space to select the joint minimum-step solution.
     flat = torch.cat((shared_particular, local_particular.flatten()))
-    y = flat - null_lift @ (null_lift.mT @ flat)
+    with measure_operation(operations, "rank_aware_coupled_null_projection"):
+        y = flat - null_lift @ (null_lift.mT @ flat)
     ya, yb = y.split((p, n * q))
     correction = BlockVector(ya * scales.identity, yb.reshape(n, q) * scale_b)
     finite_norm(correction.identity, correction.local)
     rank = shared_info["rank"] + sum(info["rank"] for info in local_stats)
     free = p + sum(free_counts)
+    # Fixed-factor perturbation estimate: shared projection and the final
+    # coupled-null projection are contractions in equilibrated coordinates.
+    # The local lift satisfies ||C||_2 <= ||C||_F. This does not bound errors
+    # in the computed factors, rank decisions, or the nonlinear forward map.
+    with measure_operation(operations, "rank_aware_residual_gain"):
+        local_gain = max((1. / info["smallest_retained_singular_value"]
+                          for info in local_stats if info["rank"]), default=0.)
+        shared_gain = 1. / shared_info["smallest_retained_singular_value"] if shared_info["rank"] else 0.
+        coupling_norm = float(torch.linalg.vector_norm(coupling))
+        gain = local_gain + math.hypot(1., coupling_norm) * shared_gain if shared_gain else local_gain
+        max_scale = max(float(scales.identity.max()) if p else 0., float(scale_b.max()) if q else 0.)
+        native_gain = gain * max_scale
     return RankAwareBlocks(
         correction, tuple(local_rows), null_lift, shared_basis[:, singular <= weak_limit],
         tuple(weak_local), fixed_local,
         {"coordinate_system": "equilibrated_free_parameters", "rank": rank, "free_columns": free,
          "nullity": free - rank, "weak_block_singular_limit": weak_limit,
          "shared_reference": "unprojected_shared_frobenius_norm",
+         "fixed_factor_equilibrated_residual_gain_estimate": gain if math.isfinite(gain) else None,
+         "fixed_factor_native_residual_gain_estimate": native_gain if math.isfinite(native_gain) else None,
          "reduced_shared": shared_info, "local": local_stats},
     )

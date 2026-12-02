@@ -11,7 +11,7 @@ from .monitoring import Linearization, OptimizationUpdate, Trial, finite_norm, m
 from .parameters import FOCAL_PARAMETERS, InvalidGeometry, PARAMETER_GROUPS, SHARED_PARAMETERS
 from .schur import BlockVector, NormalBlocks, column_scales, damped_schur_step
 from .square_root import SquareRootBlocks, compress_observation_rows, rank_aware_blocks, square_root_step
-from .batched_jacobian import batch_jacobian, residual_fp32_batch, residual_fp64_batch
+from .batched_jacobian import batch_jacobian, fp64_raster_precision, residual_fp32_batch, residual_fp64_batch
 from .jacobian_columns import independent_column_jacobian
 
 
@@ -324,6 +324,122 @@ def _precision_limited(values, scaled_norm, reason):
             and scaled_norm <= 8 * eps)
 
 
+def _raster_trial_evidence(current, candidate, predicted, actual, linearized_motion):
+    """Empirical resolution evidence, conditional on stored projection operands.
+
+    No estimated radius is an end-to-end error bound. Require a demonstrated
+    sign disagreement between the native and compensated FP64 objectives, in
+    addition to the size guards, before any rejected set can be precision-limited.
+    """
+    r0, c0, f0, g0, _, _ = current
+    r1, c1, f1, g1, _, _ = candidate
+    eta0, eta1 = _lm_norm(r0 - c0), _lm_norm(r1 - c1)
+    native_delta, compensated_delta = f0 - f1, g0 - g1
+    native_motion, compensated_motion = _lm_norm(r1 - r0), _lm_norm(c1 - c0)
+
+    def interval(objective, eta):
+        norm = math.sqrt(objective)
+        return (max(0., norm - eta) ** 2, (norm + eta) ** 2)
+
+    l0, u0 = interval(f0, eta0)
+    l1, u1 = interval(f1, eta1)
+    low, high = l0 - u1, u0 - l1
+    uncertainty = max(abs(low - native_delta), abs(high - native_delta))
+    resolution = eta0 + eta1
+    consistent = actual is None or actual == native_delta
+    # Conditional summation allowance for the stored squared weighted rows.
+    # A sequence of at most n+2 rounded FP64 operations on each term is a
+    # conservative depth for square, positive sums, batch sums and subtraction.
+    u = torch.finfo(r0.dtype).eps / 2
+    nu = (r0.numel() + 2) * u
+    gamma = nu / (1 - nu)
+    ordinary_allowance = gamma / (1 - gamma) * (f0 + f1)
+    compensated_allowance = gamma / (1 - gamma) * (g0 + g1)
+    # Do not use the normal-number model when a nonzero squared row underflows.
+    minimum = math.sqrt(torch.finfo(r0.dtype).tiny)
+    normal_squares = all(not bool(((row != 0) & (row.abs() < minimum)).any()) for row in (r0, r1, c0, c1))
+    sign_disagreement = normal_squares and (
+        (native_delta <= 0 and compensated_delta > compensated_allowance)
+        or (native_delta > ordinary_allowance and compensated_delta < -compensated_allowance))
+    # The Jacobian, QR factors and upstream geometry are not error-bounded.
+    # The linearized size is only a guard, not a certificate of stationarity.
+    unresolved = (consistent and normal_squares and resolution > 0 and low <= 0 <= high
+                  and max(native_motion, compensated_motion, linearized_motion) <= resolution
+                  and predicted is not None and abs(predicted) <= uncertainty
+                  and abs(native_delta) <= uncertainty)
+    return {
+        "uncertainty_kind": "empirical_final_raster_roundoff_only",
+        "end_to_end_bound_available": False,
+        "jacobian_error_bound_available": False,
+        "current_residual_l2": math.sqrt(f0), "candidate_residual_l2": math.sqrt(f1),
+        "current_residual_discrepancy_l2": eta0, "candidate_residual_discrepancy_l2": eta1,
+        "current_raster_addition_error_l2": current[4], "candidate_raster_addition_error_l2": candidate[4],
+        "current_raster_subtraction_error_l2": current[5], "candidate_raster_subtraction_error_l2": candidate[5],
+        "current_empirical_objective_interval": [l0, u0], "candidate_empirical_objective_interval": [l1, u1],
+        "empirical_reduction_interval": [low, high], "empirical_reduction_uncertainty": uncertainty,
+        "actual_reduction": native_delta, "compensated_reduction": compensated_delta,
+        "conditional_native_objective_accumulation_allowance": ordinary_allowance,
+        "conditional_compensated_objective_accumulation_allowance": compensated_allowance,
+        "normal_squared_residuals": normal_squares,
+        "predicted_reduction": predicted, "linearized_observation_l2": linearized_motion,
+        "native_observation_change_l2": native_motion, "compensated_observation_change_l2": compensated_motion,
+        "fixed_jacobian_prediction_residual_perturbation_estimate": 2 * eta0 * linearized_motion,
+        "objective_replay_matches": consistent, "sign_disagreement": sign_disagreement,
+        "unresolved": unresolved,
+    }
+
+
+def _rank_precision_evidence(data, parameters, layout, base, position, system, tested, current_loss,
+                             rank_record, measurements):
+    """Inspect every rejected correction at this state, without changing acceptance.
+
+    A missing, nonfinite or contradictory diagnostic is not evidence for a stop.
+    The original failure is preserved for invalid geometry and uncertified limits.
+    """
+    evidence = {"kind": "empirical_final_raster_roundoff_only", "tested": [], "evaluated_states": 0,
+                "certified_end_to_end": False, "precision_limited": False}
+    rank_record["precision_evidence"] = evidence
+    if not tested or any(status not in ("insufficient_reduction", "nonpositive_predicted_reduction")
+                         for _, _, status, _, _ in tested):
+        evidence["reason"] = "non_resolution_rejection_or_missing_trial"
+        return False
+
+    def evaluate(point):
+        evidence["evaluated_states"] += 1
+        measurements.objective_evaluations += 1
+        with measurements.time("objective"), measure_operation(measurements.operations, "fp64_raster_precision"):
+            return fp64_raster_precision(data, parameters, layout.unpack(base, point),
+                                         operations=measurements.operations)
+
+    try:
+        current = evaluate(position)
+        if current[2] != current_loss:
+            evidence["reason"] = "current_objective_replay_disagrees"
+            return False
+        for label, point, status, predicted, actual in tested:
+            effective = _effective_step(position, point, system.gradient.identity.dtype)
+            motion = _lm_norm(system.observation_change(effective))
+            record = _raster_trial_evidence(current, evaluate(point), predicted, actual, motion)
+            record.update(system.stored_prediction_roundoff_estimate(effective))
+            record.update(kind=label, rejection=status)
+            evidence["tested"].append(record)
+    except (InvalidGeometry, FloatingPointError, OverflowError) as error:
+        evidence["reason"] = f"invalid_precision_diagnostic: {error}"
+        return False
+    eta = _lm_norm(current[0] - current[1])
+    for metric in ("equilibrated", "native"):
+        gain = rank_record[f"fixed_factor_{metric}_residual_gain_estimate"]
+        estimate = eta * gain if gain is not None else None
+        evidence[f"current_raster_only_{metric}_correction_uncertainty_estimate"] = (
+            estimate if estimate is not None and math.isfinite(estimate) else None)
+    evidence["precision_limited"] = (all(item["unresolved"] for item in evidence["tested"])
+                                     and any(item["sign_disagreement"] and item["kind"] == "rank_aware_undamped"
+                                             for item in evidence["tested"]))
+    evidence["reason"] = ("raster_roundoff_changes_reduction_sign" if evidence["precision_limited"]
+                          else "insufficient_evaluation_resolution_evidence")
+    return evidence["precision_limited"]
+
+
 @torch.no_grad()
 def fit_stage(model, data, parameters, stage, groups, values, stats, measurements, record):
     config = parameters.config
@@ -408,8 +524,9 @@ def fit_stage(model, data, parameters, stage, groups, values, stats, measurement
         gradient_ready = scaled_norm <= options.scaled_gradient_tolerance and (
             config.gradient_tolerance is None or projected_norm <= config.gradient_tolerance
         )
-        rank_model = rank_record = rank_trial = None
-        if options.rank_aware:
+        rank_model = rank_trial = None
+        rank_record = {"performed": False, "reason": "gradient_not_ready"} if options.rank_aware else None
+        if options.rank_aware and (gradient_ready or options.rank_diagnostics_every_linearization):
             with measurements.time("linear_solve"):
                 rank_model = rank_aware_blocks(
                     system, scales, fixed_local, row_counts, operations=operations,
@@ -417,12 +534,14 @@ def fit_stage(model, data, parameters, stage, groups, values, stats, measurement
                     weak_limit=math.sqrt(options.minimum_damping),
                 )
             rank_record = rank_model.diagnostics.copy()
+            rank_record.update(performed=True, reason="stationarity" if gradient_ready else "explicit_diagnostics")
         probe_norms = (None, None)
         focal_probe = None
         step_tolerances = (options.native_step_tolerance, options.scaled_step_tolerance)
         check_step = any(tolerance is not None for tolerance in step_tolerances)
         step_ready = not check_step
         precision_limited = False
+        tested = []
         if gradient_ready and check_step:
             # Strong damping can make a large unresolved displacement appear small.
             # Probe at the configured damping floor without committing the candidate.
@@ -434,14 +553,17 @@ def fit_stage(model, data, parameters, stage, groups, values, stats, measurement
             focal_probe = _focal_norms(layout, effective, scales)
             step_ready = _small_step(probe_norms, step_tolerances)
             if rank_model is not None:
-                damped = rank_model.displacement(system, effective, scales)
-                _, probe_status, (_, _, _, actual_reduction, _) = _trial_step(
+                with measure_operation(operations, "rank_aware_displacement"):
+                    damped = rank_model.displacement(system, effective, scales)
+                _, probe_status, (_, _, predicted_reduction, actual_reduction, _) = _trial_step(
                     model, data, parameters, base, position, layout, system, scales,
                     probe, expression_slice, values.total, measurements, operations=operations,
                 )
                 damped.update(actual_reduction=actual_reduction, evaluation=probe_status)
+                tested.append(("minimum_damping_probe", point, probe_status, predicted_reduction, actual_reduction))
                 correction = rank_model.correction
-                undamped = rank_model.displacement(system, correction, scales)
+                with measure_operation(operations, "rank_aware_displacement"):
+                    undamped = rank_model.displacement(system, correction, scales)
                 rank_record.update(minimum_damping_probe=damped, undamped_correction=undamped)
                 undamped_ready = _small_step(_step_norms(correction, scales), step_tolerances)
                 observable_ready = _small_step(
@@ -453,7 +575,8 @@ def fit_stage(model, data, parameters, stage, groups, values, stats, measurement
                 if not undamped_ready:
                     rank_trial = correction
                     precision_limited = (
-                        torch.equal(position.identity + correction.identity, position.identity)
+                        observable_ready and probe_status in ("insufficient_reduction", "nonpositive_predicted_reduction")
+                        and torch.equal(position.identity + correction.identity, position.identity)
                         and torch.equal(position.local + correction.local, position.local)
                     )
         measurements.linearizations.append(Linearization(
@@ -464,10 +587,14 @@ def fit_stage(model, data, parameters, stage, groups, values, stats, measurement
         if index == 0 or len(measurements.updates) % config.log_every == 0:
             record(stage.name, index, values, stats, norms)
         if precision_limited:
-            return values, stats, "stopped", "FP64 rounding prevents the unresolved rank-aware displacement"
+            rank_record["termination_reason_code"] = "precision_limited_parameter_rounding"
+            return values, stats, "stopped", "precision_limited_parameter_rounding: FP64 rounding prevents the unresolved rank-aware displacement"
         if gradient_ready and step_ready:
             if rank_model is not None and rank_record["nullity"]:
+                rank_record["termination_reason_code"] = "observable_stationarity"
                 return values, stats, "converged", "observable stationarity reached with numerical data null space"
+            if rank_record is not None:
+                rank_record["termination_reason_code"] = "strict_convergence"
             reason = "scaled projected gradient and displacement tolerances reached" if check_step else (
                 "scaled projected gradient tolerance reached"
             )
@@ -494,12 +621,19 @@ def fit_stage(model, data, parameters, stage, groups, values, stats, measurement
             )
             native_step, scaled_step, predicted, actual, ratio = reductions
             focal = _trial_focal_displacement(layout, position, step, scales) if native_step is not None else None
-            kind = displacement = None
-            if rank_model is not None:
-                kind = "rank_aware_undamped" if undamped_trial else "damped"
-                if candidate is not None:
-                    effective = _effective_step(position, candidate[0], system.gradient.identity.dtype)
+            kind = ("rank_aware_undamped" if undamped_trial else "damped") if options.rank_aware else None
+            displacement = None
+            if (rank_model is not None and native_step is not None and
+                    (candidate is not None or reason in ("insufficient_reduction", "nonpositive_predicted_reduction"))):
+                point = candidate[0] if candidate is not None else _candidate(position, step, expression_slice, config.expression_limit)
+                effective = _effective_step(position, point, system.gradient.identity.dtype)
+                with measure_operation(operations, "rank_aware_displacement"):
                     displacement = rank_model.displacement(system, effective, scales)
+                if gradient_ready and rank_trial is not None and candidate is None:
+                    tested.append((kind, point, reason, predicted, actual))
+            elif gradient_ready and rank_trial is not None and candidate is None:
+                # Record invalid/nonfinite candidates without attempting to evaluate them again.
+                tested.append((kind, None, reason, predicted, actual))
             measurements.add_trial(Trial(
                 stage.name, index, trial, trial_damping, candidate is not None, reason, scaled_norm,
                 native_step, predicted, actual, ratio, condition, scaled_step, focal, kind, displacement,
@@ -524,12 +658,24 @@ def fit_stage(model, data, parameters, stage, groups, values, stats, measurement
                 # schedule supplies the remaining trials at this linearization.
                 continue
             if damping >= options.maximum_damping:
+                if rank_trial is not None and _rank_precision_evidence(
+                        data, parameters, layout, base, position, system, tested, values.total, rank_record, measurements):
+                    rank_record["termination_reason_code"] = "precision_limited_raster_roundoff"
+                    return values, stats, "stopped", "precision_limited_raster_roundoff: rejected corrections below demonstrated FP64 raster evaluation resolution"
+                if rank_record is not None:
+                    rank_record["termination_reason_code"] = "no_acceptable_step"
                 if options.arithmetic_dtype == "float32" and _precision_limited(values, scaled_norm, reason):
                     return values, stats, "stopped", "FP32 small-residual stagnation; recovery targets evaluated separately"
                 return values, stats, "no_acceptable_step", f"damping limit reached ({reason})"
             damping = min(options.maximum_damping, damping * 4)
             measurements.stage_damping = damping
         else:
+            if rank_trial is not None and _rank_precision_evidence(
+                    data, parameters, layout, base, position, system, tested, values.total, rank_record, measurements):
+                rank_record["termination_reason_code"] = "precision_limited_raster_roundoff"
+                return values, stats, "stopped", "precision_limited_raster_roundoff: rejected corrections below demonstrated FP64 raster evaluation resolution"
+            if rank_record is not None:
+                rank_record["termination_reason_code"] = "no_acceptable_step"
             if options.arithmetic_dtype == "float32" and _precision_limited(values, scaled_norm, reason):
                 return values, stats, "stopped", "FP32 small-residual stagnation; recovery targets evaluated separately"
             return values, stats, "no_acceptable_step", f"trial-step budget exhausted ({reason})"
@@ -541,4 +687,6 @@ def fit_stage(model, data, parameters, stage, groups, values, stats, measurement
                 stale += 1
             if stale >= config.patience:
                 return values, stats, "stopped", "objective improvement below tolerance"
+    if options.rank_aware and measurements.linearizations:
+        measurements.linearizations[-1].rank_aware["termination_reason_code"] = "budget_exhausted"
     return values, stats, "budget_exhausted", "iteration budget reached"

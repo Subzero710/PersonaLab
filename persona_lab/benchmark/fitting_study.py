@@ -939,7 +939,7 @@ _NATIVE_FORMAT = "personalab-native-fitting-study-v1"
 
 
 def _native_case_config(case, iterations, batch_size, row_compression, *,
-                        rank_aware=False, rank_relative_tolerance=None):
+                        rank_aware=False, rank_relative_tolerance=None, rank_diagnostics_every_linearization=False):
     known = case.camera.startswith("known")
     weak = case.camera.endswith("weak-perspective")
     focal = "fixed" if known or weak else ("shared" if case.camera.endswith("shared-focal") else "per-observation")
@@ -952,7 +952,8 @@ def _native_case_config(case, iterations, batch_size, row_compression, *,
         jacobian_rows=case.differentiation_batch if case.jacobian == "rows" else 8,
         jacobian_columns=case.differentiation_batch if case.jacobian == "columns" else None,
         native_step_tolerance=1e-7, scaled_gradient_tolerance=1e-12,
-        rank_aware=rank_aware, rank_relative_tolerance=rank_relative_tolerance)
+        rank_aware=rank_aware, rank_relative_tolerance=rank_relative_tolerance,
+        rank_diagnostics_every_linearization=rank_diagnostics_every_linearization)
     config = FitConfig(camera_mode="known" if known else "estimated",
         camera_model=None if known else ("weak-perspective" if weak else "perspective"),
         focal_mode=focal, initial_focal_factor=None if focal == "fixed" else 1.5,
@@ -983,6 +984,7 @@ def _native_plan(model, cases, definitions, args, provenance):
             case, args.native_iterations, args.native_batch_size, args.native_row_compression,
             rank_aware=getattr(args, "native_rank_aware", False),
             rank_relative_tolerance=getattr(args, "native_rank_rtol", None),
+            rank_diagnostics_every_linearization=getattr(args, "native_rank_diagnostics_every_linearization", False),
         )
 
     def prepare(case, training=None):
@@ -1336,14 +1338,6 @@ def _run_native_plan(args, model, plans, plan, definitions):
             manifest.update(status="interrupted", exit_code=error.exit_code)
             log(f"Interrupted by {error}, preserved outputs in {output}")
             checkpoint()
-            if args.native_archive:
-                try:
-                    with study_signals():
-                        package_study(output, args.native_archive, extra_logs=args.native_validation_logs)
-                    archive_status = {"status": "completed", "path": str(args.native_archive)}
-                except (OSError, ValueError, StudyInterrupted) as failure:
-                    archive_status = {"status": "failed", "reason": str(failure)}
-                log(f"Archive status: {archive_status}")
         except (OSError, RuntimeError, ValueError, ArithmeticError, MemoryError) as error:
             if manifest["active"] is not None:
                 index, name = manifest["active"]
@@ -1353,6 +1347,17 @@ def _run_native_plan(args, model, plans, plan, definitions):
             manifest.update(status="failed", exit_code=1, error=f"{type(error).__name__}: {error}")
             log(manifest["error"])
         finally:
+            # Publish the terminal benchmark status before archiving it. Packaging
+            # is independent of convergence and must never erase the benchmark code.
+            checkpoint()
+            if args.native_archive:
+                try:
+                    with study_signals():
+                        package_study(output, args.native_archive, extra_logs=args.native_validation_logs)
+                    archive_status = {"status": "completed", "path": str(args.native_archive)}
+                except (OSError, ValueError, StudyInterrupted) as failure:
+                    archive_status = {"status": "failed", "reason": str(failure)}
+                log(f"Archive status: {archive_status}")
             manifest["archive"] = archive_status
             checkpoint()
     return manifest["exit_code"]
@@ -1458,6 +1463,8 @@ def main(argv=None):
     parser.add_argument("--native-row-compression", action="store_true")
     parser.add_argument("--native-rank-aware", action="store_true",
                         help="use rank-aware FP64 convergence diagnostics and a safeguarded undamped data step")
+    parser.add_argument("--native-rank-diagnostics-every-linearization", action="store_true",
+                        help="explicitly factor every rank-aware linearization for investigation")
     parser.add_argument("--native-rank-rtol", type=float,
                         help="explicit relative solver rank cutoff for --native-rank-aware")
     parser.add_argument("--native-repetitions", type=int)
@@ -1499,11 +1506,12 @@ def main(argv=None):
     parser.add_argument("--historical-report", type=Path, help="the original count-study-v2.json")
     parser.add_argument("--worker", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
-    if (args.native_rank_aware or args.native_rank_rtol is not None) and (
+    if (args.native_rank_aware or args.native_rank_rtol is not None
+            or args.native_rank_diagnostics_every_linearization) and (
             args.protocol != "native-recovery" or args.native_action not in ("plan", "run", "resume")):
         parser.error("Native rank-aware options apply to native-recovery plan, run and resume")
-    if args.native_rank_rtol is not None and not args.native_rank_aware:
-        parser.error("--native-rank-rtol requires --native-rank-aware")
+    if (args.native_rank_rtol is not None or args.native_rank_diagnostics_every_linearization) and not args.native_rank_aware:
+        parser.error("Native rank diagnostics and cutoff options require --native-rank-aware")
     if args.worker:
         job = read_json(args.worker)
         if job.get(SCALABILITY_STUDY):

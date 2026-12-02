@@ -105,14 +105,16 @@ def compensate_world_translation(camera: Camera, displacement: Tensor) -> Camera
     return replace(camera, translation=camera.translation - camera.scale[..., None] * shift[..., :2])
 
 
-def project(points: Tensor, camera: Camera) -> Tensor:
+def project(points: Tensor, camera: Camera, *, raster_terms=False) -> Tensor | tuple[Tensor, Tensor, Tensor]:
     """Project (..., N, 3) to (..., N, 2) in integer-centered raster pixels.
 
     Leading dimensions of points and all camera tensors broadcast together.
     Points are expressed in the world axes used by the supplied camera.
     Perspective projection raises ValueError if any depth is nonpositive
     or nonfinite. Weak perspective uses the first two rotated coordinates.
-    Off-frame pixel coordinates remain valid.
+    Off-frame pixel coordinates remain valid. With raster_terms=True, return
+    the unchanged pixels and the two stored FP terms of the final addition
+    for a separate numerical diagnostic.
     """
     _validate_tensor(points, "3D points", (None, 3))
     _broadcast(points.shape[:-2], _camera_batch(camera, points))
@@ -125,13 +127,40 @@ def project(points: Tensor, camera: Camera) -> Tensor:
         if (depth <= 0).any():
             raise ValueError("Perspective projection requires positive camera depth")
         normalized = camera_points[..., :2] / depth
-        pixels = (
-            normalized * camera.focal_length[..., None, :]
-            + camera.principal_point[..., None, :]
-        )
+        product = normalized * camera.focal_length[..., None, :]
+        offset = camera.principal_point[..., None, :]
+        pixels = product + offset
     else:
         _validate_tensor(rotated, "Rotated points", (None, 3))
-        pixels = rotated[..., :2] * camera.scale[..., None, None] + camera.translation[..., None, :]
+        product = rotated[..., :2] * camera.scale[..., None, None]
+        offset = camera.translation[..., None, :]
+        pixels = product + offset
 
     _validate_tensor(pixels, "Projected pixel coordinates", (None, 2))
+    if raster_terms:
+        return pixels, product, offset.expand_as(pixels)
     return pixels
+
+
+def raster_residual_roundoff(projected, product, offset, observed):
+    """FP64 diagnostic: isolate rounding of the raster addition and subtraction.
+
+    TwoSum recovers the rounding error of each addition with finite normal
+    intermediates, round-to-nearest and gradual underflow. The upstream product
+    and offset are treated as stored inputs, not exact GNM projection values.
+    The compensated residual is rounded to FP64; it is not the LM objective.
+    """
+    if any(t.dtype != torch.float64 for t in (projected, product, offset, observed)):
+        raise ValueError("Raster roundoff diagnostics require FP64")
+
+    def addition_error(a, b, total):
+        z = total - a
+        return (a - (total - z)) + (b - z)
+
+    native = projected - observed
+    addition = addition_error(product, offset, projected)
+    subtraction = addition_error(projected, -observed, native)
+    compensated = native + (addition + subtraction)
+    if not all(bool(torch.isfinite(t).all()) for t in (native, addition, subtraction, compensated)):
+        raise FloatingPointError("Nonfinite raster roundoff diagnostic")
+    return native, compensated, addition, subtraction
