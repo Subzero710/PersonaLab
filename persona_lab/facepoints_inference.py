@@ -27,15 +27,34 @@ def digest(path):
 
 
 def load_selection(path, dataset):
-    if digest(path) != "96524f6a9b93aa9acc94cb1d48816c171474882c35c8259367e7bab73a681a68":
-        raise ValueError("Unexpected V7 selection file SHA-256")
+    """Validate an explicit ordered ZIP selection; preserve the pinned V7 contract."""
     record = json.loads(Path(path).read_text(encoding="utf-8"))
-    ids = record["observation_ids"]
-    if (record["format"] != "personalab-issue14-v7-selection-v1"
-            or not isinstance(ids, list) or len(ids) != 50
+    if not isinstance(record, dict):
+        raise ValueError("Selection must be a JSON object")
+    kind = record.get("format")
+    ids = record.get("observation_ids")
+    if kind == "personalab-issue14-v7-selection-v1":
+        if digest(path) != "96524f6a9b93aa9acc94cb1d48816c171474882c35c8259367e7bab73a681a68":
+            raise ValueError("Unexpected V7 selection file SHA-256")
+        if not isinstance(ids, list) or len(ids) != 50:
+            raise ValueError("Require the exact verified 50-image V7 ZIP selection")
+    elif kind == "personalab-facepoints-zip-selection-v1":
+        if set(record) != {"format", "input_zip_sha256", "observation_ids"}:
+            raise ValueError("Unexpected Facepoints ZIP selection fields")
+    else:
+        raise ValueError("Unknown Facepoints selection format")
+    if (not isinstance(ids, list) or not ids
             or any(not isinstance(i, str) or not i.startswith("zip:") or len(i) <= 4 for i in ids)
-            or len(set(ids)) != 50 or digest(dataset) != record["input_zip_sha256"]):
-        raise ValueError("Require the exact verified 50-image V7 ZIP selection")
+            or len(set(ids)) != len(ids) or digest(dataset) != record.get("input_zip_sha256")):
+        raise ValueError("Invalid selection IDs or input ZIP SHA-256")
+    with ZipFile(dataset) as archive:
+        names = Counter(info.filename for info in archive.infolist())
+        for identifier in ids:
+            name = identifier[4:]
+            if (names[name] != 1 or archive.getinfo(name).is_dir()
+                    or Path(name).suffix.lower() not in (".jpg", ".jpeg")
+                    or archive.getinfo(name).file_size > 32 * 1024 * 1024):
+                raise ValueError(f"Missing, duplicate, non-JPEG or oversized ZIP member: {name}")
     return ids
 
 
@@ -138,7 +157,7 @@ def main():
             except (OSError, ValueError, RuntimeError, KeyError) as exc:
                 attempt["error"] = f"{type(exc).__name__}: {exc}"
             attempts.append(attempt)
-            print(f"{index+1}/50 {identifier}: {attempt['error'] or 'OK'}", flush=True)
+            print(f"{index+1}/{len(ids)} {identifier}: {attempt['error'] or 'OK'}", flush=True)
     report = {"format": "personalab-facepoints-inference-v1", "revision": REVISION,
               "weights_sha256": WEIGHTS_SHA256, "points_sha256": digest(root / "points_gnm.json"),
               "config_sha256": digest(root / "model/config.json"), "selection_sha256": digest(args.selection),

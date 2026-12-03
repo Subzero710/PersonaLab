@@ -254,8 +254,8 @@ def main():
             "mapping_sha256": None if mapping is None else digest_json(mapping.to_record()),
             "anatomical_review": "pending", "visibility": "unavailable", "successes": len(stds),
             "failure_count": len(attempts)-len(stds)})
-    print(f"{len(stds)}/50 imported; binder {'passed' if mapping is not None else 'failed'}", flush=True)
-    if mapping is None or len(stds) != 50:
+    print(f"{len(stds)}/{len(ids)} imported; binder {'passed' if mapping is not None else 'failed'}", flush=True)
+    if mapping is None or len(stds) != len(ids):
         raise SystemExit(1)
 
 

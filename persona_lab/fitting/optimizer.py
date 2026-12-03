@@ -10,6 +10,7 @@ import numpy as np
 import torch
 
 from .configuration import FitConfig
+from .dental_constraints import DentalConstraints, FEASIBILITY_RTOL, fit_constrained_stage
 from .initialization import initialize
 from .levenberg_marquardt import fit_stage as fit_lm_stage
 from .losses import evaluate_objective
@@ -155,14 +156,28 @@ def _fit_identity(model, observations, config, initial, progress, trace_stages, 
     data = prepare_observations(observations, model.reference, config, model=model,
                                 correspondences=correspondences)
     selection = resolve_selection(model, config)
+    if config.dental_envelope is not None and (data.surface is None or not bool((data.counts == 620).all())):
+        raise ValueError("Constrained real Facepoints fitting requires all 620 eligible observations per image")
     geometry = None
     if data.surface is not None:
         if (len(selection.identity) == model.head.identity_dim
                 or len(selection.expression) == model.head.expression_dim) and not config.lm.fp64_square_root:
             raise ValueError("Complete native dense fitting requires explicit FP64 square-root LM")
         geometry = data.surface.sparse_geometry(model)
-    initial_state, choices = initialize(model, data, config, initial, geometry=geometry)
+    dental = DentalConstraints(model, config) if config.dental_envelope is not None else None
+    if dental is None:
+        initial_state, choices = initialize(model, data, config, initial, geometry=geometry)
+    else:
+        initial_state, choices = initialize(model, data, config, initial, geometry=geometry, dental=dental)
     parameters = FittingParameters(model, data, initial_state, selection, config, geometry=geometry)
+    dental_initial = None
+    if config.dental_envelope is not None:
+        if len(selection.identity) != model.head.identity_dim or len(selection.expression) != model.head.expression_dim:
+            raise ValueError("Constrained full-native fitting must keep all identity and expression coefficients trainable")
+        parameters.dental = dental
+        dental_initial = parameters.dental.report(parameters, parameters.values())
+        if not dental_initial["all"]["feasible"] or not dental_initial["compact"]["feasible"]:
+            raise ValueError(f"Initial geometry violates the dental envelope: {dental_initial}")
     groups = parameters.groups()
     if not any(stage.iterations and any(groups[name] for name in stage.groups)
                for stage in config.stages):
@@ -176,6 +191,7 @@ def _fit_identity(model, observations, config, initial, progress, trace_stages, 
     run = FitMeasurements(device, trace_stages=trace_stages, profile_operations=profile is not None,
                           trial_progress=trial_progress)
     stage_diagnostics = []
+    run.dental_trace = {"linearizations": [], "accepted": []}
     initial_stats, final, final_stats = None, None, None
     status, reason = "budget_exhausted", "Iteration budget reached"
     stage_name = "initial evaluation"
@@ -238,7 +254,8 @@ def _fit_identity(model, observations, config, initial, progress, trace_stages, 
                     model, data, parameters, stage, names, values, run, record,
                 )
             else:
-                values, current_stats, status, reason = fit_lm_stage(
+                solver = fit_constrained_stage if dental_initial is not None else fit_lm_stage
+                values, current_stats, status, reason = solver(
                     model, data, parameters, stage, names, values, current_stats, run, record,
                 )
             steps = len(run.updates) - before
@@ -271,6 +288,34 @@ def _fit_identity(model, observations, config, initial, progress, trace_stages, 
                 stage.name, names, len(run.updates) - before, status, start_loss, run.last_objective.total, str(error),
             ))
 
+    dental_validity = anatomical_validity_record(initial=True, final=final is not None)
+    if dental_initial is not None:
+        # Do not publish even a retained state if its final independent geometry
+        # evaluation fails. Numerical failure is not an anatomical fallback.
+        try:
+            dental_final = parameters.dental.report(parameters, parameters.values()) if final is not None else None
+        except (FloatingPointError, RuntimeError, ValueError) as error:
+            dental_final = None
+            final, final_stats = None, None
+            status, reason = "numerical_failure", f"final dental geometry evaluation: {error}"
+        if dental_final is not None and (not dental_final["all"]["feasible"] or not dental_final["compact"]["feasible"]):
+            final, final_stats = None, None
+            status, reason = "numerical_failure", "Final geometry violates the dental envelope"
+        last = run.dental_trace["linearizations"][-1] if run.dental_trace["linearizations"] else None
+        kkt_at_final = last if last is not None and last["accepted_updates"] == len(run.updates) and final is not None else None
+        dental_validity = {
+            "status": "empirical_dental_envelope_enforced" if final is not None else "dental_state_unavailable",
+            "source": config.dental_envelope_sha256,
+            "source_archives": parameters.dental.provenance,
+            "fdi_status": parameters.dental.fdi_status,
+            "reason": "Operational empirical measurements only; not a certificate of complete anatomical validity or subject fidelity",
+            "enabled_constraints": ["neutral_dental_envelope", "posed_dental_envelope"],
+            "measurements_per_mesh": len(parameters.dental.metrics.keys),
+            "relative_numerical_feasibility_tolerance": FEASIBILITY_RTOL,
+            "states": {"initial": dental_initial, "final": dental_final},
+            "final_kkt": kkt_at_final,
+            "optimization": run.dental_trace,
+        }
     instrumentation = {}
     if profile is not None:
         try:
@@ -295,7 +340,7 @@ def _fit_identity(model, observations, config, initial, progress, trace_stages, 
         runtime={
             **dense_provenance,
             "coefficient_regularization": config.coefficient_regularization(),
-            "anatomical_validity": anatomical_validity_record(initial=True, final=final is not None),
+            "anatomical_validity": dental_validity,
             "python": platform.python_version(), "numpy": np.__version__,
             "torch": str(torch.__version__), "initialization_seconds": initialization_seconds,
             "optimization_seconds": elapsed - initialization_seconds, "total_seconds": elapsed,

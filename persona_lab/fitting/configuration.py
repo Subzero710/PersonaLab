@@ -209,6 +209,10 @@ class FitConfig:
     identity_region_weights: tuple[tuple[str, float], ...] = ()
     expression_region_weights: tuple[tuple[str, float], ...] = ()
     anatomical_constraints: tuple[tuple[str, float], ...] = ()
+    # Opt-in, authenticated empirical dental envelope; not an official GNM prior.
+    dental_envelope: str | None = None
+    dental_envelope_sha256: str | None = None
+    dental_duality_gap_tolerance: float = 1e-10
 
     def __post_init__(self):
         constraints = self.anatomical_constraints
@@ -219,6 +223,26 @@ class FitConfig:
         object.__setattr__(self, "anatomical_constraints", ())
         if self.solver not in SOLVERS or not isinstance(self.lm, LevenbergMarquardtConfig):
             raise ValueError("Select a supported solver and a LevenbergMarquardtConfig")
+        if (self.dental_envelope is None) != (self.dental_envelope_sha256 is None):
+            raise ValueError("Dental envelope requires both path and SHA-256")
+        if self.dental_envelope is not None:
+            digest = self.dental_envelope_sha256
+            if (not isinstance(self.dental_envelope, str) or not self.dental_envelope
+                    or not isinstance(digest, str) or len(digest) != 64
+                    or any(c not in "0123456789abcdef" for c in digest)):
+                raise ValueError("Invalid dental envelope path or SHA-256")
+            if (self.solver != "levenberg-marquardt" or not self.lm.fp64_square_root
+                    or self.lm.rank_aware or self.expression_limit is not None
+                    or self.improvement_tolerance is not None
+                    or self.lm.native_step_tolerance is not None
+                    or self.lm.scaled_step_tolerance is not None
+                    or self.lm.scaled_gradient_tolerance <= 0
+                    or any(getattr(self, f"{group}_weight") != 0 for group in GROUPS)
+                    or self.identity_region_weights or self.expression_region_weights):
+                raise ValueError("Dental envelope requires zero-prior native FP64 square-root LM, "
+                                 "unbounded coefficients and constrained KKT termination, not rank-aware stopping")
+            if finite_number(self.dental_duality_gap_tolerance, "dental_duality_gap_tolerance") <= 0:
+                raise ValueError("Dental duality gap tolerance must be positive")
         if self.lm.fp64_square_root and self.solver != "levenberg-marquardt":
             raise ValueError("FP64 square-root requires Levenberg-Marquardt")
         if self.lm.fp32_forward == "compensated" and (
@@ -310,6 +334,12 @@ class FitConfig:
         ):
             raise ValueError("Stages require unique names and a positive iteration budget")
         object.__setattr__(self, "stages", stages)
+        if self.dental_envelope is not None:
+            active = [stage for stage in stages if stage.iterations]
+            if (len(active) != 1 or set(active[0].groups) != set(GROUPS)
+                    or (self.camera_mode, self.camera_model, self.focal_mode) !=
+                    ("estimated", "perspective", "per-observation")):
+                raise ValueError("Dental-constrained fitting requires one joint identity/expression/pose/camera stage")
 
     def coefficient_regularization(self):
         """Describe the native-coordinate L2 term recorded with new fits."""
@@ -335,6 +365,9 @@ class FitConfig:
         options = asdict(self)
         if not self.anatomical_constraints:
             del options["anatomical_constraints"]
+        if self.dental_envelope is None:
+            for name in ("dental_envelope", "dental_envelope_sha256", "dental_duality_gap_tolerance"):
+                del options[name]
         if self.train_joints is None:
             del options["train_joints"]
         if not self.retain_failed_state:

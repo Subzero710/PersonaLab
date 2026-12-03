@@ -71,3 +71,54 @@ def test_iris_side_and_vertex_weight():
     g = {name: np.ones(145) for name in ("eye_interiors", "left", "lower_teeth_and_gums")}
     result = native_rows(rows, np.empty((0,3), dtype=int), g, 145)
     assert all(r["issues"] for r in result)
+
+
+
+def test_explicit_zip_selection_300(tmp_path):
+    import json
+    from zipfile import ZipFile
+    from persona_lab.facepoints_inference import digest, load_selection
+
+    dataset = tmp_path / "dataset.zip"
+    names = [f"bright/{i:05d}.jpg" for i in range(300)]
+    with ZipFile(dataset, "w") as archive:
+        for name in names:
+            archive.writestr(name, b"selection-only test member")
+    selection = tmp_path / "selection.json"
+    ids = ["zip:" + name for name in reversed(names)]
+    record = {"format": "personalab-facepoints-zip-selection-v1",
+              "input_zip_sha256": digest(dataset), "observation_ids": ids}
+    selection.write_text(json.dumps(record))
+    assert load_selection(selection, dataset) == ids
+    for changes in (
+        {"observation_ids": []},
+        {"observation_ids": [ids[0], ids[0]]},
+        {"observation_ids": ["zip:absent.jpg"]},
+        {"observation_ids": [None]},
+        {"input_zip_sha256": "0" * 64},
+        {"format": "unknown"},
+        {"format": "personalab-issue14-v7-selection-v1"},
+        {"unexpected": True},
+    ):
+        selection.write_text(json.dumps(record | changes))
+        with pytest.raises(ValueError):
+            load_selection(selection, dataset)
+
+
+def test_explicit_zip_selection_rejects_duplicate_members(tmp_path):
+    import json
+    from zipfile import ZipFile
+    from persona_lab.facepoints_inference import digest, load_selection
+
+    dataset = tmp_path / "dataset.zip"
+    with ZipFile(dataset, "w") as archive:
+        archive.writestr("a.jpg", b"first")
+        with pytest.warns(UserWarning, match="Duplicate name"):
+            archive.writestr("a.jpg", b"second")
+    selection = tmp_path / "selection.json"
+    selection.write_text(json.dumps({
+        "format": "personalab-facepoints-zip-selection-v1",
+        "input_zip_sha256": digest(dataset), "observation_ids": ["zip:a.jpg"],
+    }))
+    with pytest.raises(ValueError, match="duplicate"):
+        load_selection(selection, dataset)

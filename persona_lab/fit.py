@@ -204,6 +204,10 @@ def _run(args):
     ):
         raise ValueError("--observation-id cannot be combined with sampling or --max-images")
     facepoints = args.observation_schema == FACEPOINTS_SCHEMA.identifier
+    if config.dental_envelope is not None and (not args.facepoints_native or args.facepoints_weights is not None
+            or config.landmark_subset is not None or args.diagnose_only or args.initialization_repetition):
+        raise ValueError("Dental-constrained fitting requires all native real Facepoints without custom weights, "
+                         "subsets, diagnostic-only mode or independent reinitializations")
     if facepoints != (args.facepoints_release is not None):
         raise ValueError("Select Facepoints schema and --facepoints-release together")
     if args.facepoints_native:

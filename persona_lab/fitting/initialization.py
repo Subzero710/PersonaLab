@@ -103,9 +103,16 @@ def _uncalibrated_cameras(axes, targets, weights, gnm_indices, image_size, kind,
     return indices, replace(camera, translation=torch.cat((translation, depth), dim=1))
 
 
-def _choose_pose(data, index, candidates, camera, kind, config, strategy):
+def _choose_pose(data, index, candidates, camera, kind, config, strategy, *, dental_mask=None):
     obs = data.observations[index]
     rotations, landmarks = candidates
+    original_count = len(landmarks)
+    original_indices = torch.arange(original_count, device=landmarks.device)
+    if dental_mask is not None:
+        original_indices = original_indices[dental_mask]
+        if not len(original_indices):
+            raise ValueError(f"{obs.observation_id} has no dental-feasible pose initialization")
+        rotations, landmarks = rotations[original_indices], landmarks[original_indices]
     mask = data.eligible[index]
     targets, indices, weights = (
         data.pixels[index, mask], data.gnm_indices[index, mask], data.weights[index, mask],
@@ -137,12 +144,12 @@ def _choose_pose(data, index, candidates, camera, kind, config, strategy):
         if isinstance(camera, WeakPerspectiveCamera):
             camera = replace(camera, scale=camera.scale[best])
     return rotations[candidate], camera, InitializationChoice(
-        strategy, candidate, len(landmarks), len(candidates),
+        strategy, int(original_indices[candidate]), original_count, len(candidates),
     )
 
 
 @torch.no_grad()
-def initialize(model, data, config, initial, *, geometry=None):
+def initialize(model, data, config, initial, *, geometry=None, dental=None):
     if not isinstance(initial, FitInitialization):
         raise ValueError("Expected a FitInitialization with native tensors")
     if not isinstance(initial.observations, Mapping) or set(initial.observations) - set(data.ids) or any(
@@ -151,9 +158,12 @@ def initialize(model, data, config, initial, *, geometry=None):
         raise ValueError("Observation initialization must reference known fitting IDs")
     ref, head = model.reference, model.head
     identity = native_tensor(initial.identity, (head.identity_dim,), ref, "Initial identity")
+    if dental is not None and not dental.metrics.report(dental.neutral(identity))["feasible"]:
+        raise ValueError("Initial identity is outside the neutral dental envelope")
     base = ObservationInitialization()
     expressions, rotations, translations, cameras, choices = [], [], [], [], []
     default_candidates = None
+    default_dental_mask = None
     for index, obs in enumerate(data.observations):
         kind, camera = observation_camera(obs, config)
         if camera is not None and config.focal_mode != "fixed":
@@ -171,14 +181,19 @@ def initialize(model, data, config, initial, *, geometry=None):
         strategy = "explicit" if item.rotations is not None else ("grid" if grid else "neutral")
         if item is base and default_candidates is not None:
             candidates = default_candidates
+            dental_mask = default_dental_mask
         else:
             candidates = _candidates(
                 model, identity, expression, pose, translation, grid, config.batch_size, geometry,
             )
+            dental_mask = (None if dental is None else dental.feasible_poses(
+                identity, expression, candidates[0], translation, config.batch_size))
             if item is base:
                 default_candidates = candidates
+                default_dental_mask = dental_mask
         try:
-            pose, camera, choice = _choose_pose(data, index, candidates, camera, kind, config, strategy)
+            pose, camera, choice = _choose_pose(data, index, candidates, camera, kind, config, strategy,
+                                               dental_mask=dental_mask)
         except ValueError as error:
             raise ValueError(f"Initialization for {obs.observation_id}: {error}") from error
         expressions.append(expression)
