@@ -214,6 +214,30 @@ class OcularDomain:
             blocks.append(InequalityBlock(slacks, shared.expand(n,-1,-1), local.expand(n,-1,-1), f'ocular_chart_{i}'))
         return blocks
 
+    def describe_inequality(self, family, row):
+        """Resolve an inequality row to its fixed native geometric definition."""
+        if family.startswith(('ocular_neutral_', 'ocular_bind_')):
+            index=int(family.rsplit('_',1)[1])
+            width=len(self.rows()[index].offset)
+            side='lower' if row<width else 'upper'
+            j=row%width
+            if index==0:
+                return {'name':self.names[j]},side
+            eye_side,eye,_=self.regions[index-1]
+            return {'name':'centered_vertex_coordinate','eye':eye_side,
+                    'native_vertex':int(eye[j//3]),'axis':'xyz'[j%3]},side
+        if family.startswith('ocular_pupil_iris_'):
+            eye=('left','right')[(row%16)//8]
+            axis=('x','y','xy_1','xy_2','xy_3','xy_5','xy_6','xy_7')[row%8]
+            return {'name':'pupil_chord' if row<16 else 'iris_minus_pupil_chord',
+                    'eye':eye,'axis':axis},'lower'
+        if family=='ocular_chart_0':
+            return {'name':'pupils_000'}, 'lower' if row==0 else 'upper'
+        if family in ('ocular_chart_1','ocular_chart_2'):
+            return {'name':'rotation_chart','eye':self.regions[int(family[-1])-1][0],
+                    'axis':('horizontal','vertical','torsion')[row%3]},'lower' if row<3 else 'upper'
+        raise ValueError(f'Unknown ocular inequality {family}')
+
     @torch.no_grad()
     def report(self, parameters, values, *, full=False):
         ns, ps = self.slacks(parameters, values)
@@ -234,11 +258,30 @@ class OcularDomain:
         world = gnm_common.joint_transforms_world_from_rotation_matrices(joints, matrices, translation,
                                                                          self.head.joint_parent_indices)
         maxdiff = 0.
+        failures=[]
+        result['articulated_failures']=failures
+        def check_surface(actual, expected, radius, side, eye, views):
+            if not bool(torch.isfinite(actual).all() & torch.isfinite(expected).all()):
+                failures.append({'check':'nonfinite_local_coordinates','eye':side,'views':list(views)})
+                result['feasible']=False
+                return
+            slack=radius+FEASIBILITY_RTOL-actual.abs()
+            difference=(actual-expected).abs()
+            for k,view in enumerate(views):
+                ss=slack.reshape(len(views),-1)[k]
+                dd=difference.reshape(len(views),-1)[k]
+                for name, vec, threshold in (('surface_bound',ss,0.),('bind_replay_discrepancy',FEASIBILITY_RTOL-dd,0.)):
+                    if float(vec.min())<threshold:
+                        j=int(vec.argmin())
+                        failures.append({'check':name,'eye':side,'view':view,'native_vertex':int(eye[j//3]),
+                            'axis':'xyz'[j%3],'side':'upper' if float(actual.reshape(len(views),-1)[k,j])>=0 else 'lower',
+                            'normalized_slack':float(vec[j]),'actual_displacement':float(actual.reshape(len(views),-1)[k,j]),
+                            'expected_displacement':float(expected.reshape(len(views),-1)[k,j])})
         ref = self.ref
         neutral = self.head(alpha[0], ref.new_zeros(self.expression_count),
                             ref.new_zeros((self.head.num_joints,3)), ref.new_zeros(3))
         if not bool(torch.isfinite(neutral).all()):
-            result['feasible'] = False; return result
+            result['feasible'] = False; failures.append({'check':'nonfinite_mesh','view':'neutral'}); return result
         result['neutral_eye_extent_mm'] = {}
         for (side, eye, _), row in zip(self.regions,self.surface_rows,strict=True):
             selected=neutral[eye]
@@ -246,6 +289,7 @@ class OcularDomain:
             actual=(local.flatten()*1000-row.offset)/row.scale
             expected=alpha[0]@row.identity.mT
             maxdiff=max(maxdiff,float((actual-expected).abs().max()))
+            check_surface(actual,expected,row.neutral_radius,side,eye,('neutral',))
             if not bool((actual.abs()<=row.neutral_radius+FEASIBILITY_RTOL).all()):
                 result['feasible']=False
             result['neutral_eye_extent_mm'][side]=((selected.amax(0)-selected.amin(0))*1000).tolist()
@@ -253,17 +297,18 @@ class OcularDomain:
             stop = min(start+parameters.config.batch_size, len(beta))
             mesh = self.head(alpha[start:stop], beta[start:stop], rotations[start:stop], translation[start:stop])
             if not bool(torch.isfinite(mesh).all()):
-                result['feasible'] = False; return result
-            for (_, eye, joint), row in zip(self.regions, self.surface_rows, strict=True):
+                result['feasible'] = False; failures.append({'check':'nonfinite_mesh','views':list(parameters.observation_ids[start:stop])}); return result
+            for (side, eye, joint), row in zip(self.regions, self.surface_rows, strict=True):
                 selected = mesh[:, eye]
                 local = (selected-selected.mean(-2,keepdim=True)) @ world[start:stop,joint,:3,:3]
                 delta = local.flatten(-2)*1000 - row.offset
                 actual = delta / row.scale
                 expected = alpha[start:stop] @ row.identity.mT + beta[start:stop] @ row.expression.mT
                 maxdiff = max(maxdiff, float((actual-expected).abs().max()))
+                check_surface(actual,expected,row.bind_radius,side,eye,parameters.observation_ids[start:stop])
                 if not bool((actual.abs() <= row.bind_radius + FEASIBILITY_RTOL).all()):
                     result['feasible'] = False
-        result['posed_bind_max_relative_difference'] = maxdiff
-        if maxdiff > FEASIBILITY_RTOL:
+        result['posed_bind_max_relative_difference'] = maxdiff if math.isfinite(maxdiff) else None
+        if not math.isfinite(maxdiff) or maxdiff > FEASIBILITY_RTOL:
             result['feasible'] = False
         return result
