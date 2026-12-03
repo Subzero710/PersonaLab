@@ -261,7 +261,11 @@ class FittingParameters:
                                           dtype=torch.long, device=reference.device)
         self.identity = self._parameter(initial.identity.index_select(0, self.identity_indices))
         self.expression = self._parameter(initial.expression.index_select(1, self.expression_indices))
-        self.pose = self._parameter(initial.rotations.index_select(1, self.joint_indices).flatten(1))
+        initial_pose = initial.rotations.index_select(1, self.joint_indices)
+        if config.ocular_native_domain:
+            from .ocular_domain import encode_eye_pose
+            initial_pose = encode_eye_pose(initial_pose, selection.joints)
+        self.pose = self._parameter(initial_pose.flatten(1))
         self.root = nn.Parameter(initial.translation.clone()) if selection.root_translation else None
         precise = config.lm.fp32_forward == "compensated"
         self.camera_delta = (
@@ -395,7 +399,11 @@ class FittingParameters:
             expression = expression.index_copy(1, self.expression_indices, values.expression)
         rotations = self.initial.rotations[start:stop]
         if values.pose is not None:
-            rotations = rotations.index_copy(1, self.joint_indices, values.pose.unflatten(-1, (-1, 3)))
+            pose = values.pose.unflatten(-1, (-1, 3))
+            if self.config.ocular_native_domain:
+                from .ocular_domain import decode_eye_pose
+                pose = decode_eye_pose(pose, self.selection.joints)
+            rotations = rotations.index_copy(1, self.joint_indices, pose)
         translation = self.initial.translation[start:stop] if values.root is None else values.root
         return identity, expression, rotations, translation
 
@@ -451,7 +459,11 @@ class FittingParameters:
         if target.expression is not None:
             changes["expression"] = state.expression.index_select(1, self.expression_indices)
         if target.pose is not None:
-            changes["pose"] = state.rotations.index_select(1, self.joint_indices).flatten(1)
+            pose = state.rotations.index_select(1, self.joint_indices)
+            if config.ocular_native_domain:
+                from .ocular_domain import encode_eye_pose
+                pose = encode_eye_pose(pose, self.selection.joints)
+            changes["pose"] = pose.flatten(1)
         if target.root is not None:
             changes["root"] = state.translation
         offsets, focals = [], []

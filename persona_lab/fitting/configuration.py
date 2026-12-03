@@ -213,6 +213,7 @@ class FitConfig:
     dental_envelope: str | None = None
     dental_envelope_sha256: str | None = None
     dental_duality_gap_tolerance: float = 1e-10
+    ocular_native_domain: bool = False
 
     def __post_init__(self):
         constraints = self.anatomical_constraints
@@ -223,6 +224,11 @@ class FitConfig:
         object.__setattr__(self, "anatomical_constraints", ())
         if self.solver not in SOLVERS or not isinstance(self.lm, LevenbergMarquardtConfig):
             raise ValueError("Select a supported solver and a LevenbergMarquardtConfig")
+        if type(self.ocular_native_domain) is not bool:
+            raise ValueError("ocular_native_domain must be boolean")
+        if self.ocular_native_domain and (self.dental_envelope is None or self.train_joints is None
+                or set(self.train_joints) != {"head", "left_eye", "right_eye"}):
+            raise ValueError("Ocular native domain requires dental constraints and all three head/eye joints")
         if (self.dental_envelope is None) != (self.dental_envelope_sha256 is None):
             raise ValueError("Dental envelope requires both path and SHA-256")
         if self.dental_envelope is not None:
@@ -363,6 +369,8 @@ class FitConfig:
     def to_dict(self):
         """Keep the established fixed-focal configuration representation."""
         options = asdict(self)
+        if not self.ocular_native_domain:
+            del options["ocular_native_domain"]
         if not self.anatomical_constraints:
             del options["anatomical_constraints"]
         if self.dental_envelope is None:

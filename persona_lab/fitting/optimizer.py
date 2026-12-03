@@ -170,6 +170,13 @@ def _fit_identity(model, observations, config, initial, progress, trace_stages, 
     else:
         initial_state, choices = initialize(model, data, config, initial, geometry=geometry, dental=dental)
     parameters = FittingParameters(model, data, initial_state, selection, config, geometry=geometry)
+    ocular_initial = None
+    if config.ocular_native_domain:
+        from .ocular_domain import OcularDomain
+        parameters.ocular = OcularDomain(model)
+        ocular_initial = parameters.ocular.report(parameters, parameters.values(), full=True)
+        if not ocular_initial["feasible"]:
+            raise ValueError(f"Initial geometry violates the native ocular domain: {ocular_initial}")
     dental_initial = None
     if config.dental_envelope is not None:
         if len(selection.identity) != model.head.identity_dim or len(selection.expression) != model.head.expression_dim:
@@ -254,7 +261,11 @@ def _fit_identity(model, observations, config, initial, progress, trace_stages, 
                     model, data, parameters, stage, names, values, run, record,
                 )
             else:
-                solver = fit_constrained_stage if dental_initial is not None else fit_lm_stage
+                if config.ocular_native_domain:
+                    from .sqp import fit_sqp_stage
+                    solver = fit_sqp_stage
+                else:
+                    solver = fit_constrained_stage if dental_initial is not None else fit_lm_stage
                 values, current_stats, status, reason = solver(
                     model, data, parameters, stage, names, values, current_stats, run, record,
                 )
@@ -316,6 +327,22 @@ def _fit_identity(model, observations, config, initial, progress, trace_stages, 
             "final_kkt": kkt_at_final,
             "optimization": run.dental_trace,
         }
+    if ocular_initial is not None:
+        try:
+            ocular_final = parameters.ocular.report(parameters, parameters.values(), full=True) if final is not None else None
+        except (FloatingPointError, RuntimeError, ValueError) as error:
+            ocular_final = None
+            final, final_stats = None, None
+            status, reason = "numerical_failure", f"final ocular geometry evaluation: {error}"
+        if ocular_final is not None and not ocular_final["feasible"]:
+            final, final_stats = None, None
+            status, reason = "numerical_failure", "Final geometry violates the native ocular domain"
+        dental_validity["status"] = "dental_and_native_ocular_domain_enforced" if final is not None else "anatomical_state_unavailable"
+        dental_validity["enabled_constraints"].extend(["native_affine_eye_geometry", "native_pupil_range", "eye_rotation_chart"])
+        dental_validity["ocular"] = {"initial": ocular_initial, "final": ocular_final, "contacts_enforced": False,
+                                     "clinical_calibration_complete": False}
+        if final is None:
+            dental_validity["final_kkt"] = None
     instrumentation = {}
     if profile is not None:
         try:
