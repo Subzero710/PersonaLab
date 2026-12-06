@@ -3,9 +3,12 @@
 __pycache__/
 .pytest_cache/
 *.egg-info/
-/datasets/
-/models/
-/outputs/
+/datasets/*
+/models/*
+/outputs/*
 /.gnm-cache/
 /neutral.obj
 /neutral.ply
+!/outputs/.gitkeep
+!/models/.gitkeep
+!/datasets/.gitkeep

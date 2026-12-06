@@ -177,7 +177,7 @@ def kkt(system, scales, blocks, active, multiplier):
             'active_constraints':len(active),
             'active_multipliers':[{'family':blocks[i].name,'flat_index':j,
                 'multiplier':float(lam),'slack':float(blocks[i].slack.flatten()[j]),
-                **({'branch_key':list(blocks[i].keys[j])} if blocks[i].name=='dental_diameter_branch' else {})}
+                **({'branch_key':list(blocks[i].keys[j])} if hasattr(blocks[i], 'keys') else {})}
                 for (i,j),lam in zip(active,multiplier,strict=True)]}
 
 
@@ -187,6 +187,9 @@ def _scales(system, blocks, floor):
     for row in blocks:
         if row.local is None:
             a+=row.shared.square().sum(0)
+        elif row.local.ndim == 2:
+            a+=row.shared.square().sum(0)
+            b[row.observation]+=row.local.square().sum(0)
         else:
             # Expanded constant ocular Jacobians share storage. Summation over
             # views is mathematically exact and avoids materializing them.
@@ -337,7 +340,7 @@ def solve_dual_qp(factor, blocks, *, tolerance=1e-10):
     return white,step,active,lam
 
 
-def solve_branch_qp(factor, blocks, dental, parameters, layout, position, run):
+def solve_branch_qp(factor, blocks, dental, parameters, layout, position, run, *, separate=None):
     """Cut generation for all linearized lower pair ratios / upper diameters.
 
     All branch cuts are necessary inequalities of the existing domain. The
@@ -354,6 +357,8 @@ def solve_branch_qp(factor, blocks, dental, parameters, layout, position, run):
             cuts, records = diameter_branch_cuts(dental, parameters, layout, position,
                                                  step, blocks, seen)
         diagnostics.extend(records)
+        if separate is not None:
+            cuts.extend(separate(step))
         if not cuts:
             return white, step, active, lam, extended, diagnostics, pass_index+1
         extended.extend(cuts)
@@ -368,7 +373,7 @@ def _repair_violation(blocks):
 
 
 def repair_candidate(factor, white, point, rows, exact, evaluate_white,
-                     dental, parameters, layout, run, *, max_corrections=8):
+                     dental, parameters, layout, run, *, max_corrections=8, snapshot=None):
     """Sequential selective QR-metric repair with complete exact checks.
 
     Initially only violated dental rows are differentiated. Newly violated
@@ -382,30 +387,35 @@ def repair_candidate(factor, white, point, rows, exact, evaluate_white,
     diagnostics = []
     proposed = layout.unpack(parameters.values(), point)
     for index in range(max_corrections):
-        if _is_feasible(exact):
+        peri = snapshot(point, proposed) if snapshot is not None else None
+        if _is_feasible(exact) and (peri is None or peri.feasible):
             break
         if any(not bool(b.slack.isfinite().all()) for b in exact):
             raise FloatingPointError('Nonfinite exact repair margin')
         seen.update(violated_dental_keys(exact))
-        old = _repair_violation(exact)
+        old = max(_repair_violation(exact), 0. if peri is None else peri.violation)
+        if not math.isfinite(old):
+            raise FloatingPointError("Undefined nonlinear repair geometry")
         with run.time('jacobian'):
             # Count a selective linearization separately from main data Jacobians.
             if seen:
                 run.jacobian_evaluations += 1
             selected = selected_dental_rows(dental, parameters, layout, point, seen)
+            peri_rows = [] if peri is None else parameters.periocular.linearize(parameters, layout, point, peri.cuts)
         guarded = [replace(b, slack=b.slack-torch.where(b.slack>0,
                    torch.minimum(b.slack*.5,b.slack.new_full((),1e-10)),
                    b.slack.new_full((),1e-10))) for b in selected]
         with run.time('linear_solve'):
-            correction = _project_correction(factor, guarded+exact[4:])
+            correction = _project_correction(factor, guarded+exact[4:]+peri_rows)
         candidate = white+correction
         if float((candidate-original).norm()) > float(original.norm()):
             diagnostics.append(dict(iteration=index+1, status='correction_norm_exceeded',
                                     selected_dental_rows=len(seen), before=old))
             break
         new_point, new_proposed, new_rows, new_exact = evaluate_white(candidate)
-        new = _repair_violation(new_exact)
-        feasible = _is_feasible(new_exact)
+        new_peri = snapshot(new_point, new_proposed) if snapshot is not None else None
+        new = max(_repair_violation(new_exact), 0. if new_peri is None else new_peri.violation)
+        feasible = _is_feasible(new_exact) and (new_peri is None or new_peri.feasible)
         improved = feasible or (math.isfinite(new) and new < old)
         diagnostics.append(dict(iteration=index+1, selected_dental_rows=len(seen),
                                 before=old, after=new if math.isfinite(new) else None, feasible=feasible,
@@ -538,7 +548,7 @@ def smooth_active_dental(parameters, values, active, multiplier, blocks=None):
 
 
 @torch.no_grad()
-def fit_sqp_stage(model,data,parameters,stage,groups,values,stats,run,record, *, on_accept=None):
+def fit_sqp_stage(model,data,parameters,stage,groups,values,stats,run,record, *, on_accept=None, on_restore=None):
     from .levenberg_marquardt import StageCoordinates,square_root_blocks,_candidate,_effective_step,_step_norms
     from .monitoring import Trial,Linearization,OptimizationUpdate
     from .parameters import InvalidGeometry
@@ -547,13 +557,45 @@ def fit_sqp_stage(model,data,parameters,stage,groups,values,stats,run,record, *,
     position=layout.pack(base,model.reference,len(data)); damping=opts.initial_damping
     run.stage_damping=damping
     trace=run.dental_trace
+    peri = getattr(parameters, 'periocular', None)
+    if peri is not None:
+        from .periocular_restore import restore
+        start = peri.snapshot(parameters, layout.unpack(base, position))
+        position, start, restored, reason = restore(
+            model, data, parameters, layout, position, start, run, on_update=on_restore)
+        base = parameters.values()
+        if trace['periocular_restoration']['initial_violation'] != 0.:
+            values, stats = run.evaluate(model, data, parameters, least_squares=True)
+            run.last_objective, run.accepted_stats = values, stats
+        if restored != 'feasible':
+            return values, stats, 'no_acceptable_step', reason
+    cached_point, cached_snapshot = None, None
+
+    def snapshot(at, proposed):
+        nonlocal cached_point, cached_snapshot
+        if cached_point is not at:
+            cached_snapshot = peri.snapshot(parameters, proposed)
+            cached_point = at
+        return cached_snapshot
+
+    def guarded_rows(rows):
+        if any(float(row.slack.min()) < -1e-12 for row in rows):
+            raise FloatingPointError('Nonlinear working inequality disagrees with exact feasibility')
+        return [replace(row, slack=row.slack.clamp_min(0.)) for row in rows]
+
     for index in range(stage.iterations+1):
         run.jacobian_evaluations+=1
         with run.time('jacobian'):
             system=square_root_blocks(data,parameters,layout,position,operations=run.operations)
             linear=dental.linearize(parameters,layout,position)
             blocks=dental_blocks(dental.metrics,linear)+ocular.linearize(parameters,layout,position)
-            scales=_scales(system,blocks,opts.diagonal_floor)
+            peri_rows = []
+            if peri is not None:
+                start = snapshot(position, layout.unpack(base, position))
+                if not start.feasible:
+                    raise ValueError('Committed SQP iterate violates the nonlinear periocular domain')
+                peri_rows = guarded_rows(peri.linearize(parameters, layout, position, start.cuts))
+            scales=_scales(system,blocks+peri_rows,opts.diagonal_floor)
         current=torch.cat((linear[0][None],linear[2]))
         if not dental.metrics.report(current)['feasible'] or not ocular.report(parameters,layout.unpack(base,position))['feasible']:
             raise ValueError('Current SQP iterate is not feasible')
@@ -561,9 +603,27 @@ def fit_sqp_stage(model,data,parameters,stage,groups,values,stats,run,record, *,
         for trial in range(1,opts.max_trials+1):
             with run.time('linear_solve'):
                 factor=BlockQR(system,scales,damping)
+            seen = set() if peri is None else set(start.cuts)
+            contact_separation = []
+
+            def separate(step):
+                with run.time('jacobian'):
+                    cuts = peri.separate_shape(parameters, layout, position, step, seen)
+                    if cuts:
+                        return guarded_rows(cuts)
+                    cuts, event = peri.separate_contact(parameters, layout, position, step, start, seen)
+                    if event is not None:
+                        contact_separation.append(event)
+                    return guarded_rows(cuts)
+
             white,step,active,lam,qp_blocks,branch_records,branch_passes=solve_branch_qp(
-                factor,blocks,dental,parameters,layout,position,run)
+                factor,blocks+peri_rows,dental,parameters,layout,position,run,
+                separate=separate if peri is not None else None)
             report=kkt(system,scales,qp_blocks,active,lam)
+            if peri is not None:
+                report['periocular_contact_separation'] = contact_separation
+                report['periocular_qp_rows'] = sum(b.slack.numel() for b in qp_blocks
+                                                   if b.name.startswith('periocular_'))
             report['diameter_branch_cuts']=branch_records
             report['diameter_branch_separation_passes']=branch_passes
             report['diameter_directional_geometry_evaluations']=branch_passes*(len(data)+1)
@@ -584,9 +644,14 @@ def fit_sqp_stage(model,data,parameters,stage,groups,values,stats,run,record, *,
                         report['dual_violation']<=opts.scaled_gradient_tolerance and
                         (config.gradient_tolerance is None or report['native_stationarity']<=config.gradient_tolerance)):
                     issues=smooth_active_dental(parameters,layout.unpack(base,position),active,lam,qp_blocks)
+                    peri_issues = [list(qp_blocks[i].keys[j]) for (i,j), multiplier in zip(active, lam, strict=True)
+                                   if qp_blocks[i].name.startswith('periocular_') and float(multiplier) != 0.
+                                   and not qp_blocks[i].keys[j][-1]]
                     report['unresolved_nonsmooth_active_metrics']=issues
-                    if issues:
-                        return values,stats,'stopped','SQP branch stationarity reached; nonsmooth dental KKT not certified'
+                    if peri is not None:
+                        report['unresolved_periocular_active_constraints'] = peri_issues
+                    if issues or peri_issues:
+                        return values,stats,'stopped','SQP branch stationarity reached; nonsmooth KKT not certified'
                     report['branch_stationarity_only']=False
                     return values,stats,'converged','SQP feasibility and smooth KKT tolerances reached'
                 if index==stage.iterations:
@@ -610,14 +675,18 @@ def fit_sqp_stage(model,data,parameters,stage,groups,values,stats,run,record, *,
                     after=before
                     effective=_effective_step(position,point)
                     predicted=[b.slack+b.motion(effective) for b in blocks]
-                    if not _is_feasible(before):
+                    trial_peri = snapshot(point, proposed) if peri is not None else None
+                    if not _is_feasible(before) or (trial_peri is not None and not trial_peri.feasible):
                         # Candidate, not previous accepted point: curved dental
                         # normals must be differentiated at the repair origin.
                         try:
                             point,proposed,rows,after,repairs=repair_candidate(
-                                factor,w,point,rows,before,evaluate_white,dental,parameters,layout,run)
+                                factor,w,point,rows,before,evaluate_white,dental,parameters,layout,run,
+                                snapshot=snapshot if peri is not None else None)
+                            trial_peri = snapshot(point, proposed) if peri is not None else None
+                            repaired = _is_feasible(after) and (trial_peri is None or trial_peri.feasible)
                             diagnostic['correction_iterations']=repairs
-                            diagnostic['correction_status']='feasible' if _is_feasible(after) else 'incomplete'
+                            diagnostic['correction_status']='feasible' if repaired else 'incomplete'
                         except (FloatingPointError,ValueError) as error:
                             diagnostic['correction_status']='failed'
                             diagnostic['correction_error']=str(error)
@@ -627,6 +696,9 @@ def fit_sqp_stage(model,data,parameters,stage,groups,values,stats,run,record, *,
                         ocular_bad=any(not bool(b.slack.isfinite().all()) or float(b.slack.min())<0 for b in after[4:])
                         reason=('infeasible_dental_and_ocular' if dental_bad and ocular_bad else
                                 'infeasible_dental' if dental_bad else 'infeasible_ocular_affine')
+                    elif trial_peri is not None and not trial_peri.feasible:
+                        reason='infeasible_periocular_endpoint'
+                        diagnostic['periocular_endpoint'] = peri.report(trial_peri, parameters.observation_ids)
                     else:
                         # Full independent native forward remains mandatory.
                         eye_report=ocular.report(parameters,proposed,full=True)
@@ -635,7 +707,13 @@ def fit_sqp_stage(model,data,parameters,stage,groups,values,stats,run,record, *,
                             reason='infeasible_ocular_articulated'
                         elif not dental.metrics.report(rows)['feasible']:
                             reason='infeasible_dental_exact'
+                        elif peri is not None and not (swept := peri.swept(
+                                parameters, layout, position, point, start, trial_peri))['feasible']:
+                            diagnostic['periocular_swept'] = swept
+                            reason='infeasible_periocular_swept'
                         else:
+                            if peri is not None:
+                                diagnostic['periocular_swept'] = swept
                             effective=_effective_step(position,point)
                             norm,scaled=_step_norms(effective,scales)
                             pred=system.predicted_reduction(effective)
@@ -664,6 +742,11 @@ def fit_sqp_stage(model,data,parameters,stage,groups,values,stats,run,record, *,
                     trace['accepted'].append({'stage':stage.name,'iteration':index+1,'accepted_updates':len(run.updates),
                         'objective':values.total,**dental.metrics.report(rows),
                         'ocular':eye_report})
+                    if peri is not None:
+                        trace['accepted'][-1]['periocular'] = {
+                            'feasible': trial_peri.feasible,
+                            'contact_candidates': sum(sum(c.candidates.values()) for c in trial_peri.contacts.values()),
+                        }
                     if fraction==1. and ratio>.75: damping=max(opts.minimum_damping,damping/3)
                     elif fraction<1. or ratio<.25: damping=min(opts.maximum_damping,damping*4)
                     run.stage_damping=damping;run.trace_accepted_state(parameters,len(data),values)

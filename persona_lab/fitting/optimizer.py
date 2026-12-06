@@ -185,6 +185,12 @@ def _fit_identity(model, observations, config, initial, progress, trace_stages, 
         dental_initial = parameters.dental.report(parameters, parameters.values())
         if not dental_initial["all"]["feasible"] or not dental_initial["compact"]["feasible"]:
             raise ValueError(f"Initial geometry violates the dental envelope: {dental_initial}")
+    periocular_initial = None
+    if config.periocular_reference is not None:
+        from .periocular_domain import PeriocularDomain
+        parameters.periocular = PeriocularDomain(model, config)
+        snapshot = parameters.periocular.snapshot(parameters, parameters.values())
+        periocular_initial = parameters.periocular.report(snapshot, parameters.observation_ids)
     groups = parameters.groups()
     if not any(stage.iterations and any(groups[name] for name in stage.groups)
                for stage in config.stages):
@@ -341,6 +347,28 @@ def _fit_identity(model, observations, config, initial, progress, trace_stages, 
         dental_validity["enabled_constraints"].extend(["native_affine_eye_geometry", "native_pupil_range", "eye_rotation_chart"])
         dental_validity["ocular"] = {"initial": ocular_initial, "final": ocular_final, "contacts_enforced": False,
                                      "clinical_calibration_complete": False}
+        if final is None:
+            dental_validity["final_kkt"] = None
+    if periocular_initial is not None:
+        periocular_final = None
+        if final is not None:
+            try:
+                snapshot = parameters.periocular.snapshot(parameters, parameters.values())
+                periocular_final = parameters.periocular.report(snapshot, parameters.observation_ids)
+                if not snapshot.feasible:
+                    final, final_stats = None, None
+                    if status not in FAILED_STATUSES:
+                        status, reason = "numerical_failure", "Final geometry violates the nonlinear periocular domain"
+            except (FloatingPointError, RuntimeError, ValueError) as error:
+                final, final_stats = None, None
+                status, reason = "numerical_failure", f"Final independent periocular geometry: {error}"
+        dental_validity["periocular"] = {"initial": periocular_initial, "final": periocular_final,
+                                        "reference_sha256": config.periocular_reference_sha256}
+        dental_validity["status"] = ("dental_ocular_and_periocular_domain_enforced" if final is not None
+                                     else "anatomical_state_unavailable")
+        dental_validity["enabled_constraints"].extend(["periocular_principal_stretch", "periocular_signed_dihedral",
+                                                       "periocular_skin_globe_contact"])
+        dental_validity["ocular"]["contacts_enforced"] = final is not None
         if final is None:
             dental_validity["final_kkt"] = None
     instrumentation = {}

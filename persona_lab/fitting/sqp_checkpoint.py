@@ -54,7 +54,8 @@ def save_checkpoint(path, point, *, context, iteration, damping, objective, deta
     return file_digest(path)
 
 
-def load_checkpoint(path, *, expected_sha256, context, template, minimum_damping, maximum_damping):
+def load_checkpoint(path, *, expected_sha256, context, template, minimum_damping, maximum_damping,
+                    legacy_seed=False):
     # Hash and parse the same bytes, rather than reopening an authenticated path.
     import io
     raw = Path(path).read_bytes()
@@ -66,7 +67,20 @@ def load_checkpoint(path, *, expected_sha256, context, template, minimum_damping
         metadata = json.loads(archive['metadata'].item())
         if set(metadata) != {'version','context','iteration','damping','objective','details'} or metadata['version'] != 1:
             raise ValueError('Unsupported checkpoint metadata')
-        if _json(metadata['context']) != _json(context):
+        stored = metadata['context']
+        if legacy_seed:
+            if ('periocular_reference_sha256' not in context['config']
+                    or 'periocular_reference_sha256' in stored['config']):
+                raise ValueError('A legacy seed must precede the nonlinear reference')
+            # A deliberately migrated seed still authenticates the source fit,
+            # model, selected coordinates and every source data digest. Its
+            # old implementation and local installation paths can differ.
+            def migration_key(value):
+                settings = {k: v for k, v in value['config'].items()
+                            if not k.startswith('periocular_') and k != 'dental_envelope'}
+                return dict({k: v for k, v in value.items() if k != 'implementation_sha256'}, config=settings)
+            stored, context = migration_key(stored), migration_key(context)
+        if _json(stored) != _json(context):
             raise ValueError('Checkpoint context differs from verified inputs or solver')
         iteration, damping, objective = (metadata[k] for k in ('iteration','damping','objective'))
         if (type(iteration) is not int or iteration < 0 or type(damping) not in (int,float)

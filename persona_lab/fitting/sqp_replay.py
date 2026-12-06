@@ -123,6 +123,14 @@ def prepare_replay(args, report, *, iterations=1):
         raise ValueError('Last saved damping is not at the exported state')
     config=replace(saved.config,lm=replace(saved.config.lm,initial_damping=last.damping),
                    stages=(replace(saved.config.stages[0],iterations=iterations),))
+    reference = getattr(args, 'periocular_reference', None)
+    if reference is not None:
+        config = replace(config, periocular_reference=str(reference),
+                         periocular_reference_sha256=args.periocular_reference_sha256,
+                         periocular_restoration_iterations=args.restoration_iterations)
+    dental_path = getattr(args, 'dental_envelope', None)
+    if dental_path is not None:
+        config = replace(config, dental_envelope=str(dental_path))
     dataset,mapping,_,_=load_inputs(model,args.audit,args.correspondences,args.release,args.images)
     provenance=saved.runtime['input']
     for key,actual in [('dataset_sha256',digest(args.images)),('manifest_sha256',digest(args.audit/'manifest.json')),
@@ -142,6 +150,9 @@ def prepare_replay(args, report, *, iterations=1):
     layout.commit(parameters,position)
     parameters.dental=DentalConstraints(model,config)
     parameters.ocular=OcularDomain(model)
+    if config.periocular_reference is not None:
+        from .periocular_domain import PeriocularDomain
+        parameters.periocular = PeriocularDomain(model, config)
     reconstructed=parameters.state(0,len(data))
     report['reconstruction_max_absolute_error']={name:float((getattr(reconstructed,name)-getattr(target,name)).abs().max())
                                               for name in ('identity','expression','rotations','translation')}
@@ -182,8 +193,9 @@ def prepare_replay(args, report, *, iterations=1):
 @torch.no_grad()
 def replay(args, report):
     model, saved, config, data, parameters, layout, run, values, stats = prepare_replay(args, report)
-    report['legacy_probe']=[]
-    _probe_legacy(data,parameters,layout,layout.pack(parameters.values(),model.reference,len(data)),report)
+    if config.periocular_reference is None:
+        report['legacy_probe']=[]
+        _probe_legacy(data,parameters,layout,layout.pack(parameters.values(),model.reference,len(data)),report)
     def record(stage,index,values,stats,norms):
         print(f"new {stage} iteration={index} objective={values.total:.12g} {norms}",flush=True)
     try:
@@ -198,6 +210,11 @@ def replay(args, report):
         if not (report['new_final_dental']['all']['feasible'] and report['new_final_dental']['compact']['feasible']
                 and report['new_final_ocular']['feasible']):
             raise ValueError('New final state fails independent native geometry verification')
+        if config.periocular_reference is not None:
+            snapshot = parameters.periocular.snapshot(parameters, parameters.values(), exhaustive=True)
+            report['new_final_periocular'] = parameters.periocular.report(snapshot, parameters.observation_ids)
+            if not snapshot.feasible:
+                raise ValueError(f'Nonlinear replay finished outside its domain: {reason}')
         if len(run.updates)!=1 and status!='converged':
             raise ValueError('New SQP did not accept a replay step')
     finally:
@@ -206,12 +223,29 @@ def replay(args, report):
         report['new_seconds']=run.seconds
 
 
+def periocular_options(parser):
+    parser.add_argument('--periocular-reference', type=Path)
+    parser.add_argument('--periocular-reference-sha256')
+    parser.add_argument('--restoration-iterations', type=int, default=60)
+    parser.add_argument('--dental-envelope', type=Path,
+                        help='Location of the original SHA-256 pinned dental envelope')
+
+
+def check_periocular_options(parser, args):
+    if (args.periocular_reference is None) != (args.periocular_reference_sha256 is None):
+        parser.error('Supply both the reviewed periocular reference and its SHA-256')
+    if args.periocular_reference is not None and torch.device(args.device).type != 'cuda':
+        parser.error('Nonlinear periocular fitting requires CUDA')
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     for key in ('fit','model-file','audit','correspondences','release','images','output'):
         parser.add_argument('--'+key,type=Path,required=True)
     parser.add_argument('--device',required=True)
+    periocular_options(parser)
     args=parser.parse_args()
+    check_periocular_options(parser, args)
     if args.output.exists():
         raise FileExistsError(args.output)
     report={'kind':'one_iteration_real_sqp_boundary_replay','bitwise_historical_replay':False,'legacy_commits':0,
