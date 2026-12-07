@@ -18,8 +18,8 @@ def main(src, dst):
         raise ValueError("Unexpected cuOpt input precision")
     model = DataModel()
     model.set_csr_constraint_matrix(a, j, offsets)
-    model.set_constraint_lower_bounds(rhs)
-    model.set_constraint_upper_bounds(np.full_like(rhs, np.inf))
+    model.set_constraint_bounds(rhs)
+    model.set_row_types(np.full(rhs.shape, "G", dtype="<U1"))
     lower, upper_bounds = np.full(d+1, -np.inf), np.full(d+1, np.inf)
     lower[-1], upper_bounds[-1] = 0., upper
     objective = np.zeros(d+1, dtype=np.float64)
@@ -28,9 +28,6 @@ def main(src, dst):
     model.set_variable_upper_bounds(upper_bounds)
     model.set_objective_coefficients(objective)
     model.set_maximize(False)
-    initial = np.zeros(d+1, dtype=np.float64)
-    initial[-1] = upper
-    model.set_initial_primal_solution(initial)
     settings = SolverSettings()
     for key, value in {
         "CUOPT_METHOD": SolverMethod.PDLP,
@@ -39,7 +36,7 @@ def main(src, dst):
         "CUOPT_PRESOLVE": 0,
         "CUOPT_CROSSOVER": False,
         "CUOPT_INFEASIBILITY_DETECTION": False,  # known feasible epigraph origin
-        "CUOPT_SAVE_BEST_PRIMAL_SOLUTION": True,
+        "CUOPT_SAVE_BEST_PRIMAL_SO_FAR": True,
         "CUOPT_PER_CONSTRAINT_RESIDUAL": True,
         "CUOPT_TIME_LIMIT": 300.,
         "CUOPT_ABSOLUTE_PRIMAL_TOLERANCE": 1e-12,
