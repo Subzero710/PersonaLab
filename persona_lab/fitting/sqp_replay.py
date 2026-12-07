@@ -124,7 +124,10 @@ def prepare_replay(args, report, *, iterations=1):
     config=replace(saved.config,lm=replace(saved.config.lm,initial_damping=last.damping),
                    stages=(replace(saved.config.stages[0],iterations=iterations),))
     reference = getattr(args, 'periocular_reference', None)
-    if reference is not None:
+    if getattr(args, 'periocular_contact_only', False):
+        config = replace(config, periocular_contact_only=True,
+                         periocular_restoration_iterations=args.restoration_iterations)
+    elif reference is not None:
         config = replace(config, periocular_reference=str(reference),
                          periocular_reference_sha256=args.periocular_reference_sha256,
                          periocular_restoration_iterations=args.restoration_iterations)
@@ -150,7 +153,7 @@ def prepare_replay(args, report, *, iterations=1):
     layout.commit(parameters,position)
     parameters.dental=DentalConstraints(model,config)
     parameters.ocular=OcularDomain(model)
-    if config.periocular_reference is not None:
+    if config.periocular_enabled:
         from .periocular_domain import PeriocularDomain
         parameters.periocular = PeriocularDomain(model, config)
     reconstructed=parameters.state(0,len(data))
@@ -193,7 +196,7 @@ def prepare_replay(args, report, *, iterations=1):
 @torch.no_grad()
 def replay(args, report):
     model, saved, config, data, parameters, layout, run, values, stats = prepare_replay(args, report)
-    if config.periocular_reference is None:
+    if not config.periocular_enabled:
         report['legacy_probe']=[]
         _probe_legacy(data,parameters,layout,layout.pack(parameters.values(),model.reference,len(data)),report)
     def record(stage,index,values,stats,norms):
@@ -210,7 +213,7 @@ def replay(args, report):
         if not (report['new_final_dental']['all']['feasible'] and report['new_final_dental']['compact']['feasible']
                 and report['new_final_ocular']['feasible']):
             raise ValueError('New final state fails independent native geometry verification')
-        if config.periocular_reference is not None:
+        if config.periocular_enabled:
             snapshot = parameters.periocular.snapshot(parameters, parameters.values(), exhaustive=True)
             report['new_final_periocular'] = parameters.periocular.report(snapshot, parameters.observation_ids)
             if not snapshot.feasible:
@@ -224,7 +227,10 @@ def replay(args, report):
 
 
 def periocular_options(parser):
-    parser.add_argument('--periocular-reference', type=Path)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--periocular-reference', type=Path)
+    mode.add_argument('--periocular-contact-only', action='store_true',
+                      help='Strict skin/globe contact without empirical shape bounds or exceptions')
     parser.add_argument('--periocular-reference-sha256')
     parser.add_argument('--restoration-iterations', type=int, default=60)
     parser.add_argument('--dental-envelope', type=Path,
@@ -232,9 +238,12 @@ def periocular_options(parser):
 
 
 def check_periocular_options(parser, args):
+    if args.periocular_contact_only and (args.periocular_reference is not None
+                                         or args.periocular_reference_sha256 is not None):
+        parser.error('Strict contact does not accept a reference or reference SHA-256')
     if (args.periocular_reference is None) != (args.periocular_reference_sha256 is None):
         parser.error('Supply both the reviewed periocular reference and its SHA-256')
-    if args.periocular_reference is not None and torch.device(args.device).type != 'cuda':
+    if (args.periocular_contact_only or args.periocular_reference is not None) and torch.device(args.device).type != 'cuda':
         parser.error('Nonlinear periocular fitting requires CUDA')
 
 

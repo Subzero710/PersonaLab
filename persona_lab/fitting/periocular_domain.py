@@ -1,4 +1,4 @@
-"""Selective native SQP rows for the calibrated nonlinear periocular domain."""
+"""Native SQP rows for strict contact or reviewed empirical periocular constraints."""
 from dataclasses import dataclass
 from functools import lru_cache
 
@@ -11,6 +11,7 @@ from ..periocular.geometry import SIDES, gram, mesh_scale, native_topology, nume
 from ..periocular.reference import load_reference
 from ..periocular.shape import ShapeDomain
 from .dental_boundary_rows import _row_block, _vjp_rows
+from .contact_rows import contact_values
 from .schur import BlockVector
 
 
@@ -38,11 +39,23 @@ class PeriocularDomain:
         self.topology = native_topology(model.triangles, self.head.vertex_groups.detach().cpu().numpy(),
                                         tuple(self.head.vertex_group_names))
         self.digest = config.periocular_reference_sha256
-        record = load_reference(config.periocular_reference, self.digest, self.topology,
-                                model.metadata["asset_sha256"], model.metadata["topology_sha256"])
-        self.shapes = {phase: {side: ShapeDomain(self.topology, bounds[phase])
-                              for side, bounds in record["bounds"].items()} for phase in ("neutral", "posed")}
-        self.contact = ContactDomain(self.topology, record["contact"]["by_side"])
+        self.contact_only = getattr(config, "periocular_contact_only", False)
+        if type(self.contact_only) is not bool:
+            raise ValueError("periocular_contact_only must be boolean")
+        if self.contact_only:
+            if config.periocular_reference is not None or self.digest is not None:
+                raise ValueError("Strict contact cannot consume an empirical reference")
+            # No exception, artificial shape envelope, or implicit fallback.
+            self.shapes = None
+            self.contact = ContactDomain(self.topology, {
+                side: {"crossings": [], "interior": []} for side in SIDES
+            }, cuda_device=ref.device)
+        else:
+            record = load_reference(config.periocular_reference, self.digest, self.topology,
+                                    model.metadata["asset_sha256"], model.metadata["topology_sha256"])
+            self.shapes = {phase: {side: ShapeDomain(self.topology, bounds[phase])
+                                  for side, bounds in record["bounds"].items()} for phase in ("neutral", "posed")}
+            self.contact = ContactDomain(self.topology, record["contact"]["by_side"], cuda_device=ref.device)
         self.joint_names = tuple(self.head.joint_names)
         regressor = self.head.pose_correctives_regressor
         self.corrective_norms = None if regressor is None else (
@@ -57,25 +70,32 @@ class PeriocularDomain:
         return parameters.geometry(obs, obs + 1, values.batch(obs, obs + 1), batched_identity=True)
 
     @torch.no_grad()
-    def meshes(self, parameters, values):
-        result = {None: self.head(*self._coords(parameters, values, None))[0].cpu().numpy()}
+    def mesh_tensors(self, parameters, values):
+        result = {None: self.head(*self._coords(parameters, values, None))[0]}
         count = len(parameters.observation_ids)
         for start in range(0, count, parameters.config.batch_size):
             stop = min(start + parameters.config.batch_size, count)
             native = parameters.geometry(start, stop, values.batch(start, stop), batched_identity=True)
-            result.update(zip(range(start, stop), self.head(*native).cpu().numpy(), strict=True))
+            result.update(zip(range(start, stop), self.head(*native), strict=True))
         return result
 
     @torch.no_grad()
+    def meshes(self, parameters, values):
+        return {obs: mesh.cpu().numpy() for obs, mesh in self.mesh_tensors(parameters, values).items()}
+
+    @torch.no_grad()
     def snapshot(self, parameters, values, *, exhaustive=False):
-        meshes = self.meshes(parameters, values)
+        tensors = self.mesh_tensors(parameters, values)
+        # Exact IPC still needs host vertices. Reuse the original CUDA mesh
+        # for the batched spatial operations instead of re-uploading it.
+        meshes = {obs: mesh.cpu().numpy() for obs, mesh in tensors.items()}
         contacts, shapes, cuts = {}, {}, {}
         violation = 0.
         for obs, mesh in meshes.items():
             phase = "neutral" if obs is None else "posed"
             reference = self.template if obs is None else meshes[None]
             shapes[obs] = {}
-            contacts[obs] = contact = self.contact.evaluate(mesh, exhaustive=exhaustive)
+            contacts[obs] = contact = self.contact.evaluate(mesh, exhaustive=exhaustive, gpu_mesh=tensors[obs])
             guard = numerical_length(mesh)
             if contact.defects:
                 violation = np.inf
@@ -90,6 +110,8 @@ class PeriocularDomain:
             if not contact.feasible and contact_violation == 0:
                 contact_violation = np.inf  # An exact violation with no differentiable witness.
             violation = max(violation, contact_violation)
+            if self.contact_only:
+                continue
             for side in SIDES:
                 domain = self.shapes[phase][side]
                 shape = shapes[obs][side] = domain.evaluate(reference, mesh, side)
@@ -107,13 +129,21 @@ class PeriocularDomain:
         states = {}
         for obs, shapes in snapshot.shapes.items():
             state_id = "neutral" if obs is None else ids[obs]
-            states[state_id] = {"shape": {side: state.report for side, state in shapes.items()},
-                                "contact": snapshot.contacts[obs].report()}
-        return {"source_sha256": self.digest, "feasible": snapshot.feasible,
+            shape = ({side: {"status": "not_enforced_no_empirical_reference"} for side in SIDES}
+                     if self.contact_only else {side: state.report for side, state in shapes.items()})
+            states[state_id] = {"shape": shape, "contact": snapshot.contacts[obs].report()}
+        return {"source_sha256": self.digest,
+                "mode": "strict_contact" if self.contact_only else "empirical_reference",
+                "contact_execution": {"spatial": "cuda_float64",
+                                      "winding_and_nearest": "cuda_float64",
+                                      "contact_witnesses_and_predicates": "cpu_float64",
+                                      "nonlinear_ccd": "cpu_float64"},
+                "shape_bounds_enforced": not self.contact_only,
+                "feasible": snapshot.feasible,
                 "max_violation": float(snapshot.violation) if np.isfinite(snapshot.violation) else None,
                 "states": states}
 
-    def _geometry_function(self, parameters, layout, position, obs, compact=None):
+    def _geometry_function(self, parameters, layout, position, obs, compact=None, *, posed_only=False):
         base, p = parameters.values(), position.identity.numel()
         coords = position.identity if obs is None else torch.cat((position.identity, position.local[obs]))
         native = self.head if compact is None else compact
@@ -122,6 +152,8 @@ class PeriocularDomain:
             first = 0 if obs is None else obs
             local = position.local[:1] if obs is None else z[None, p:]
             values = layout.unpack(base.batch(first, first + 1), BlockVector(z[:p], local))
+            if posed_only and obs is not None:
+                return native(*parameters.geometry(obs, obs + 1, values, batched_identity=True))[0]
             identity = parameters.geometry(first, first+1, values)[0]
             r = self.ref
             neutral = native(identity[None], r.new_zeros((1, self.head.expression_dim)),
@@ -140,7 +172,9 @@ class PeriocularDomain:
             grouped.setdefault(key[:3], []).append((key, cut))
         for (obs, family, side), rows in grouped.items():
             phase = "neutral" if obs is None else "posed"
-            shape = self.shapes[phase][side]
+            if family != "contact" and self.contact_only:
+                raise ValueError("Shape inequality in strict contact mode")
+            shape = None if family == "contact" else self.shapes[phase][side]
             items = [cut for _, cut in rows]
             if family == "contact":
                 support = [item.vertices for item in items]
@@ -150,19 +184,19 @@ class PeriocularDomain:
                 support = [shape.faces[item.row] for item in items]
             ids = np.unique(np.concatenate(support))
             evaluator = SparseHeadLandmarks(self.head, indices=ids[:, None], weights=np.ones((len(ids), 1)))
-            leaf, mesh = self._geometry_function(parameters, layout, position, obs, evaluator)
+            leaf, mesh = self._geometry_function(parameters, layout, position, obs, evaluator,
+                                                 posed_only=family == "contact")
             leaf = leaf.requires_grad_()
             if obs is None:
                 observed = mesh(leaf)
                 reference = self.ref[ids]
+            elif family == "contact":
+                observed = mesh(leaf)
             else:
                 reference, observed = mesh(leaf)
             index = lambda values: torch.as_tensor(np.searchsorted(ids, values), device=leaf.device)
             if family == "contact":
-                output = torch.stack([
-                    ((observed[index(item.vertices)] * leaf.new_tensor(item.weights)[:, None]).sum(0)
-                     @ leaf.new_tensor(item.direction) + item.offset) / self.length
-                    for item in items])
+                output = contact_values(observed, ids, items, self.length)
             else:
                 output = torch.stack(list(shape.cut_values(reference, observed, items, index, torch).values()))
             smooth = [item.smooth for item in items]
@@ -181,6 +215,8 @@ class PeriocularDomain:
     @torch.enable_grad()
     def separate_shape(self, parameters, layout, position, step, seen):
         """Separate the linearized 2x2 PSD constraints without a global Jacobian."""
+        if self.contact_only:
+            return []
         found = {}
         for obs in (None, *range(len(parameters.observation_ids))):
             phase = "neutral" if obs is None else "posed"
@@ -240,6 +276,52 @@ class PeriocularDomain:
             return [], hit
         seen.add(key)
         return cuts, hit
+
+    @torch.no_grad()
+    def restoration_endpoint_cuts(self, start, rejection, seen):
+        """Separate new endpoint violations at the unchanged restoration origin.
+
+        Only existing geometric witnesses are used. A negative SAT gap for
+        a previously noncrossing pair has no certified separating branch here;
+        leave it unresolved rather than fabricate a feasible normal.
+        """
+        from ..periocular.contact import Witness
+        if rejection.get("reason") != "new_or_deeper_penetration_during_restoration":
+            return {}
+        obs = rejection["observation"]
+        mesh = start.meshes[obs]
+        tol = numerical_length(mesh)
+        found = {}
+        for side, af, bf in rejection.get("new_crossings", ()):
+            av, bv = self.topology.faces[[af, bf]]
+            gap, i, j, direction = self.contact._sat(mesh[av], mesh[bv], av, bv)
+            bound = self.contact.crossings[side].get((af, bf), 0.)
+            if gap + bound < -tol:
+                continue
+            key = (obs, "contact", side, "restoration_new_pair", af, bf, i, j)
+            if key not in seen:
+                found[key] = Witness("triangle_support", (af, bf), (i, j), (1., -1.),
+                                     tuple(direction), bound)
+        for item in rejection.get("deeper_vertices", ()):
+            side, vertex = item["key"]
+            # Existing interior vertices already supply every tied closest
+            # face in the original snapshot. Do not duplicate their rows.
+            if (side, vertex) in start.contacts[obs].interior:
+                continue
+            depth = self.contact.signed_depth(side, vertex, mesh, tol)
+            if depth > tol:
+                continue  # contradictory exact origin, not a new exterior cut
+            distance, nearest = self.contact._nearest(
+                vertex, self.topology.globes[side],
+                self.contact.spatial.tensor(mesh), tol)
+            for face in nearest:
+                key = (obs, "contact", side, "restoration_new_vertex", vertex, face)
+                if key not in seen:
+                    row = self.contact._vertex_face(vertex, face, mesh, on_surface=distance <= tol)
+                    found[key] = Witness(row.kind, row.native, row.vertices, row.weights,
+                                         row.direction, self.contact.interior[side].get(vertex, 0.),
+                                         False)
+        return found
 
     def _velocity(self, parameters, before, after, obs):
         """Upper bound on native vertex speed on the parameter segment.
@@ -318,13 +400,16 @@ class PeriocularDomain:
                 restoring_depths = {key: row["depth_m"] for key, row in old_inside.items() if not row["allowed"]}
                 new = end.contacts[obs]
                 tolerance = max(numerical_length(a), numerical_length(b))
-                if (any(key not in existing and row["contact"] == "crossing" and not row["allowed"]
-                        for key, row in new.pairs.items())
-                        or any(not row["allowed"] and (key not in old_inside or
-                               row["depth_m"] > old_inside[key]["depth_m"] + tolerance)
-                               for key, row in new.interior.items())):
+                new_crossings = [list(key) for key, row in new.pairs.items()
+                                 if key not in existing and row["contact"] == "crossing" and not row["allowed"]]
+                deeper_vertices = [{"key": list(key), "before_m": old_inside.get(key, {}).get("depth_m", 0.),
+                                    "after_m": row["depth_m"]}
+                                   for key, row in new.interior.items() if not row["allowed"] and
+                                   (key not in old_inside or row["depth_m"] > old_inside[key]["depth_m"] + tolerance)]
+                if new_crossings or deeper_vertices:
                     return {"feasible": False, "reason": "new_or_deeper_penetration_during_restoration",
-                            "observation": obs}
+                            "observation": obs, "new_crossings": new_crossings,
+                            "deeper_vertices": deeper_vertices, "numerical_tolerance_m": tolerance}
             check = swept_contacts(self.contact, path, speed, affine, restoring=existing,
                                    restoring_depths=restoring_depths, start_state=start.contacts[obs])
             check["observation"] = obs

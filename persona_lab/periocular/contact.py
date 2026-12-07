@@ -167,7 +167,13 @@ class ContactState:
 
 
 class ContactDomain:
-    def __init__(self, topology, reference):
+    def __init__(self, topology, reference, *, cuda_device=None):
+        # The CPU reference backend is explicit; CUDA fitting always supplies
+        # its native device. There is no exception-driven backend switching.
+        self.spatial = None
+        if cuda_device is not None:
+            from .cuda_spatial import CudaSpatial
+            self.spatial = CudaSpatial(topology, cuda_device)
         self.tool = ipc_toolkit()
         self.topology = topology
         self.skin_vertices = np.unique(topology.faces[topology.skin])
@@ -216,6 +222,8 @@ class ContactDomain:
         return Witness("vertex_face", (vertex, face), ids, tuple(weights), tuple(direction))
 
     def _nearest(self, vertex, globe_ids, vertices, tolerance):
+        if self.spatial is not None:
+            return self.spatial.nearest(vertices, [vertex], globe_ids, tolerance)[0]
         p = vertices[vertex]
         triangles = vertices[self.topology.faces[globe_ids]]
         low, high = triangles.min(axis=1), triangles.max(axis=1)
@@ -231,17 +239,24 @@ class ContactDomain:
         nearest = tuple(sorted(face for d, face in found if np.sqrt(d) <= np.sqrt(best) + tolerance))
         return float(np.sqrt(best)), nearest
 
-    def _interior(self, side, vertices, triangles, tolerance):
+    def _interior(self, side, vertices, triangles, tolerance, *, gpu_mesh=None):
         globe = self.topology.globes[side]
-        lo, hi = triangles.min(axis=(0, 1)), triangles.max(axis=(0, 1))
-        skin = self.skin_vertices
-        skin = skin[((lo <= vertices[skin]) & (vertices[skin] <= hi)).all(axis=-1)]
         rows, witnesses, ambiguous = {}, {}, []
-        for vertex in skin.tolist():
-            value = winding(vertices[vertex], triangles)
-            if abs(value) <= 1e-8:
-                continue
-            distance, nearest = self._nearest(vertex, globe, vertices, tolerance)
+        if self.spatial is not None:
+            queries = self.spatial.interior_queries(gpu_mesh, self.skin_vertices, side, tolerance)
+        else:
+            lo, hi = triangles.min(axis=(0, 1)), triangles.max(axis=(0, 1))
+            skin = self.skin_vertices
+            skin = skin[((lo <= vertices[skin]) & (vertices[skin] <= hi)).all(axis=-1)]
+            def cpu_queries():
+                for v in skin.tolist():
+                    w = winding(vertices[v], triangles)
+                    if abs(w) <= 1e-8:
+                        continue
+                    d, f = self._nearest(v, globe, vertices, tolerance)
+                    yield v, w, d, f
+            queries = cpu_queries()
+        for vertex, value, distance, nearest in queries:
             if distance <= tolerance:
                 continue
             if abs(value - 1) > 1e-8:
@@ -265,15 +280,19 @@ class ContactDomain:
         Ambiguous evaluations fail closed.
         """
         globe_ids = self.topology.globes[side]
-        distance, nearest = self._nearest(vertex, globe_ids, vertices, tolerance)
+        query_mesh = self.spatial.tensor(vertices) if self.spatial is not None else vertices
+        distance, nearest = self._nearest(vertex, globe_ids, query_mesh, tolerance)
         if not np.isfinite(distance) or not nearest:
             raise FloatingPointError("Undefined signed globe depth")
         if distance <= tolerance:
             # At the numerical boundary use the unsigned distance as an
             # upper estimate, never round a possibly positive depth down.
             return distance
-        triangles = vertices[self.topology.faces[globe_ids]]
-        value = winding(vertices[vertex], triangles)
+        if self.spatial is not None:
+            value = self.spatial.winding_values(query_mesh, [vertex], side)[0]
+        else:
+            triangles = vertices[self.topology.faces[globe_ids]]
+            value = winding(vertices[vertex], triangles)
         if abs(value) <= 1e-8:
             return -distance
         if abs(value - 1.) <= 1e-8:
@@ -325,9 +344,13 @@ class ContactDomain:
                 or any(self.tool.edge_edge_distance(a[i], a[j], b[k], b[l]) <= limit
                        for (i, j), (k, l) in product(EDGES, repeat=2)))
 
-    def evaluate(self, vertices, *, exhaustive=False):
+    def evaluate(self, vertices, *, exhaustive=False, gpu_mesh=None):
         if vertices.dtype != np.float64 or not np.isfinite(vertices).all():
             raise ValueError("Contact evaluation requires finite FP64 native vertices")
+        if self.spatial is not None:
+            gpu_mesh = self.spatial.tensor(vertices if gpu_mesh is None else gpu_mesh)
+        elif gpu_mesh is not None:
+            raise ValueError("CUDA mesh supplied to CPU reference backend")
         tol = numerical_length(vertices)
         topology = self.topology
         state = ContactState({}, {}, {}, {}, {})
@@ -341,14 +364,21 @@ class ContactDomain:
             except ValueError as error:
                 state.defects[side] = str(error)
                 continue
-            inside, witness, ambiguous = self._interior(side, vertices, globe, tol)
+            inside, witness, ambiguous = self._interior(side, vertices, globe, tol, gpu_mesh=gpu_mesh)
             state.interior.update(inside)
             state.witnesses.update(witness)
             if ambiguous:
                 state.defects[side] = {"uncertain_winding_vertices": ambiguous}
-            pairs = face_pairs(vertices - tol, vertices + tol, topology, side, exhaustive=exhaustive)
+            if self.spatial is None:
+                pairs = face_pairs(vertices - tol, vertices + tol, topology, side, exhaustive=exhaustive)
+                screened = pairs
+            else:
+                pairs = self.spatial.pairs(gpu_mesh - tol, gpu_mesh + tol, side)
+                if exhaustive and pairs != face_pairs(vertices-tol, vertices+tol, topology, side, exhaustive=True):
+                    raise FloatingPointError("CUDA AABB candidate set differs from exhaustive CPU reference")
+                screened = self.spatial.screen(gpu_mesh, pairs, tol)
             state.candidates[side] = len(pairs)
-            for af, bf in pairs:
+            for af, bf in screened:
                 av, bv = topology.faces[[af, bf]]
                 a, b = vertices[av], vertices[bv]
                 signed, i, j, axis = self._sat(a, b, av, bv)
@@ -566,7 +596,8 @@ def swept_contacts(domain, position, velocity, affine=False, *, restoring=(),
     queried = {}
     candidates = {}
     for side in SIDES:
-        pairs = face_pairs(low, high, topology, side)
+        pairs = (face_pairs(low, high, topology, side) if domain.spatial is None
+                 else domain.spatial.pairs(low, high, side))
         candidates[side] = len(pairs)
         # Vertices of any pair whose ordinary zero-crossing CCD is replaced
         # by a bounded-overlap certificate must also have their own continuous

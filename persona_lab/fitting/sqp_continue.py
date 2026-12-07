@@ -66,7 +66,7 @@ def _export_native(output, model, parameters):
         stream.write('# GNM native neutral, metres\n')
         np.savetxt(stream, mesh, fmt='v %.17g %.17g %.17g')
         np.savetxt(stream, model.triangles + 1, fmt='f %d %d %d')
-    if parameters.config.periocular_reference is not None:
+    if parameters.config.periocular_enabled:
         written = []
         for obs in range(len(parameters.observation_ids)):
             vertices = model.head(state.identity, state.expression[obs], state.rotations[obs],
@@ -126,7 +126,7 @@ def continuation(args, report):
     root = args.output/'checkpoints'; root.mkdir()
     linearizations = args.output/'linearizations'; linearizations.mkdir()
     restoration = args.output/'restoration'
-    if config.periocular_reference is not None:
+    if config.periocular_enabled:
         restoration.mkdir()
         report['restoration_checkpoints'] = []
         write_json(args.output/'fit-config.json', config.to_dict())
@@ -179,23 +179,23 @@ def continuation(args, report):
         report['restoration_checkpoints'].append(entry)
         write_json(restoration/f'{iteration:06d}.json', entry)
 
-    input_phase = 'input' if config.periocular_reference is not None else None
+    input_phase = 'input' if config.periocular_enabled else None
     checkpoint(layout.pack(parameters.values(),model.reference,len(data)),values,stats,damping,
                {'origin':'loaded_checkpoint' if checkpoint_path is not None else 'archived_native_export',
                 'phase': input_phase})
     try:
         values,stats,status,reason=fit_sqp_stage(model,data,parameters,config.stages[0],
             config.stages[0].groups,values,stats,run,record,on_accept=on_accept,
-            on_restore=on_restore if config.periocular_reference is not None else None)
+            on_restore=on_restore if config.periocular_enabled else None)
         report['solver_status'],report['solver_reason']=status,reason
-        if config.periocular_reference is not None:
+        if config.periocular_enabled:
             measured = run.dental_trace.get('periocular_restoration', {})
             write_json(restoration/'restoration.json', measured)
             report['cuda_peak_allocated_bytes'] = torch.cuda.max_memory_allocated(model.reference.device)
             report['cuda_peak_reserved_bytes'] = torch.cuda.max_memory_reserved(model.reference.device)
             if measured.get('status') != 'feasible':
                 raise ValueError(f'Periocular restoration failed locally: {reason}')
-        report['final_dental'],report['final_ocular']=_verify(parameters, exhaustive=config.periocular_reference is not None)
+        report['final_dental'],report['final_ocular']=_verify(parameters, exhaustive=config.periocular_enabled)
         report['final_objective']=values.total
         report['final_rms_px']=stats.overall.rms_px
         report['final_damping']=run.stage_damping
@@ -208,7 +208,7 @@ def continuation(args, report):
         last=run.dental_trace['linearizations'][-1] if run.dental_trace['linearizations'] else None
         report['final_kkt']=last if last is not None and last['accepted_updates']==len(run.updates) else None
         _export_native(args.output,model,parameters)
-        if config.periocular_reference is not None:
+        if config.periocular_enabled:
             write_json(args.output/'final-kkt.json', report['final_kkt'])
             if status != 'converged':
                 raise ValueError(f'Nonlinear SQP did not certify convergence: {status}: {reason}')
@@ -237,7 +237,9 @@ def main():
     check_periocular_options(parser, args)
     if (args.seed_checkpoint is None) != (args.seed_sha256 is None):
         parser.error('A seed requires both the legacy checkpoint and its SHA-256')
-    if args.seed_checkpoint is not None and (args.resume_checkpoint is not None or args.periocular_reference is None):
+    if args.seed_checkpoint is not None and (
+            args.resume_checkpoint is not None
+            or (args.periocular_reference is None and not args.periocular_contact_only)):
         parser.error('A legacy seed is available only for a new nonlinear run')
     if args.iterations < 1:
         parser.error('Positive continuation iteration budget required')

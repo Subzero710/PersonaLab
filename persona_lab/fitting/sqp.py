@@ -219,86 +219,157 @@ def _exact_blocks(ocular, parameters, values, blocks, dental_slacks):
     return [replace(b, slack=s) for b,s in zip(blocks,slacks,strict=True)]
 
 
-def _project_correction(factor, blocks, *, tolerance=1e-12, max_updates=4096, return_active=False):
-    """Dual active-set projection of zero onto possibly infeasible-at-zero halfspaces.
+class ProjectionBudgetExhausted(FloatingPointError):
+    """No feasibility conclusion can be drawn from this outcome."""
 
-    In whitened coordinates minimize ||x||^2/2 subject to s + W x >= 0.
-    Existing active equations stay satisfied during insertion. If an insertion
-    would make an old dual multiplier negative, drop that row before continuing.
-    A dependent inconsistent row with no dual blocker is infeasible. No normal
-    products, unconstrained repair, or assumption of primal feasibility at zero.
+
+class _CorrectionQR:
+    """Thin QR of unit active normals, maintained in native FP64 coordinates.
+
+    Append uses twice-orthogonalized modified Gram-Schmidt; removal factors
+    only the small surviving columns of R, not the full ambient-space matrix.
+    No normal equations are formed. The caller checks final primal and dual
+    conditions in the original coordinates.
+    """
+    def __init__(self, template):
+        self.q = template.new_empty((template.numel(), 0))
+        self.r = template.new_empty((0, 0))
+
+    def split(self, normal):
+        top = self.q.mT @ normal
+        z = normal - self.q @ top
+        extra = self.q.mT @ z
+        z = z - self.q @ extra
+        top = top + extra
+        return top, z
+
+    def append(self, top, z, length):
+        k = self.r.shape[0]
+        r = self.r.new_zeros((k+1, k+1))
+        r[:k, :k] = self.r
+        r[:k, k] = top
+        r[k, k] = length
+        self.q = torch.cat((self.q, (z / length)[:, None]), dim=1)
+        self.r = r
+
+    def remove(self, index):
+        k = self.r.shape[0]
+        if k == 1:
+            self.q = self.q[:, :0]
+            self.r = self.r[:0, :0]
+            return
+        surviving = torch.cat((self.r[:, :index], self.r[:, index+1:]), dim=1)
+        q, self.r = torch.linalg.qr(surviving, mode='reduced')
+        self.q = self.q @ q
+
+
+def _worst_correction_margin(blocks, step):
+    # One host transfer for all block minima/indices and finite flags. The
+    # block order and first-minimum tie rule are unchanged.
+    minima, indices, finite = [], [], []
+    for block in blocks:
+        slack = (block.slack + block.motion(step)).flatten()
+        value, index = slack.min(0)
+        minima.append(value)
+        indices.append(index)
+        finite.append(torch.isfinite(slack).all())
+    values = torch.stack(minima)
+    ids = torch.stack(indices)
+    valid = torch.stack(finite).all()
+    value, block = values.min(0)
+    # Transfer integers separately from FP64 values to preserve exact indices.
+    status = torch.stack((valid.to(torch.long), block, ids.gather(0, block.reshape(1))[0]))
+    ok, k, j = status.tolist()
+    if not ok:
+        raise FloatingPointError('Nonfinite correction margins')
+    return float(value), (k, j)
+
+
+def _project_correction(factor, blocks, *, tolerance=1e-12, max_updates=4096, return_active=False):
+    """Dual active-set projection of zero onto possibly infeasible halfspaces.
+
+    Same QR metric, inequalities and update rule as the original projection;
+    active QR is updated rather than reconstructed at every insertion.
+    Budget exhaustion is not an infeasibility certificate.
     """
     x = torch.zeros_like(factor.target)
-    active, normals = [], []
+    active, normals, lengths = [], [], []
     multipliers = x.new_empty(0)
+    qr = _CorrectionQR(x)
     updates = 0
-    while updates < max_updates:
+    if not blocks:
+        return (x, [], multipliers) if return_active else x
+    while True:
         step = factor.step(x)
-        worst, key = -tolerance, None
-        for k, block in enumerate(blocks):
-            slacks = (block.slack + block.motion(step)).flatten()
-            if not bool(torch.isfinite(slacks).all()):
-                raise FloatingPointError('Nonfinite correction margins')
-            value, j = slacks.min(0)
-            if float(value) < worst:
-                worst, key = float(value), (k, int(j))
-        if key is None:
+        worst, key = _worst_correction_margin(blocks, step)
+        if worst >= -tolerance:
             if normals:
-                w=torch.stack(normals)
-                residual=x-w.mT@multipliers
-                eps=torch.finfo(x.dtype).eps*max(w.shape)*max(1.,float(x.norm()),float(multipliers.norm()))
-                if float(residual.norm())>64*eps or float(multipliers.min()) < -64*eps:
+                w = torch.stack(normals)
+                residual = x - w.mT @ multipliers
+                eps = torch.finfo(x.dtype).eps * max(w.shape) * max(
+                    1., float(x.norm()), float(multipliers.norm()))
+                if float(residual.norm()) > 64*eps or float(multipliers.min()) < -64*eps:
                     raise FloatingPointError('Dual correction stationarity or multiplier sign lost')
             if return_active:
-                lengths = torch.stack([factor.row(*blocks[k].row(j)).norm() for k,j in active]) if active else x.new_empty(0)
-                return x, active, multipliers / lengths
+                scale = torch.stack(lengths) if lengths else x.new_empty(0)
+                return x, active, multipliers / scale
             return x
+        if updates >= max_updates:
+            raise ProjectionBudgetExhausted('Dual correction update budget exhausted')
         if key in active:
             raise FloatingPointError('Active correction margin lost numerical feasibility')
-        k,j = key
+        k, j = key
         normal = factor.row(*blocks[k].row(j))
         length = normal.norm()
-        if not bool(torch.isfinite(length)) or float(length) == 0:
+        if not bool(torch.isfinite(length) & (length > 0)):
             raise FloatingPointError('Inconsistent zero or nonfinite correction normal')
         normal = normal / length
         rhs = -blocks[k].slack.flatten()[j] / length
         pending = x.new_zeros(())
         while updates < max_updates:
             updates += 1
+            top, z = qr.split(normal)
             if normals:
-                w = torch.stack(normals)
-                q,r = torch.linalg.qr(w.mT, mode='reduced')
-                if bool((r.diagonal().abs() <= torch.finfo(r.dtype).eps * max(w.shape)).any()):
-                    raise FloatingPointError('Dependent correction active set')
-                top = q.mT @ normal
-                z = normal - q @ top
-                coeff = torch.linalg.solve_triangular(r, top[:,None], upper=True).squeeze(-1)
-                # Multipliers refer to unit normals in the whitened metric.
-                ratios = torch.where(coeff > 0, multipliers.clamp_min(0) / coeff.clamp_min(torch.finfo(x.dtype).tiny), torch.inf)
+                coeff = torch.linalg.solve_triangular(qr.r, top[:, None], upper=True).squeeze(-1)
+                ratios = torch.where(coeff > 0, multipliers.clamp_min(0) /
+                                     coeff.clamp_min(torch.finfo(x.dtype).tiny), torch.inf)
                 dual, drop = ratios.min(0)
-                dual = float(dual)
+                valid_rank = (qr.r.diagonal().abs() >
+                              torch.finfo(x.dtype).eps * max(x.numel(), len(normals))).all()
             else:
-                z, coeff, dual, drop = normal, x.new_empty(0), math.inf, None
-            rank_tol = torch.finfo(x.dtype).eps * max(x.numel(),len(normals)+1)
-            z2 = float(z.square().sum())
-            primal = max(0.,float(rhs - normal @ x))/z2 if z2 > rank_tol**2 else math.inf
-            t = min(primal, dual)
-            if not math.isfinite(t):
-                raise FloatingPointError('Incompatible linearized correction halfspaces')
+                coeff, dual, drop = x.new_empty(0), x.new_full((), math.inf), x.new_zeros((), dtype=torch.long)
+                valid_rank = x.new_ones((), dtype=torch.bool)
+            rank_tol = torch.finfo(x.dtype).eps * max(x.numel(), len(normals)+1)
+            z2 = z.square().sum()
+            primal = torch.where(z2 > rank_tol**2,
+                                 (rhs - normal @ x).clamp_min(0.) / z2, torch.inf)
+            t = torch.minimum(primal, dual)
+            # Consolidate the dependent host decisions into one transfer.
+            flags = torch.stack((valid_rank, torch.isfinite(t), primal <= dual,
+                                 torch.isfinite(z2)))
+            ok_rank, ok_step, insert, ok_z = flags.tolist()
+            if not ok_rank:
+                raise FloatingPointError('Dependent correction active set')
+            if not ok_step or not ok_z:
+                raise FloatingPointError('Incompatible or numerically unresolved correction halfspaces')
             x = x + t*z
             multipliers = multipliers - t*coeff
             pending = pending + t
-            if primal <= dual:
-                active.append(key); normals.append(normal)
+            if insert:
+                qr.append(top, z, z2.sqrt())
+                active.append(key)
+                normals.append(normal)
+                lengths.append(length)
                 multipliers = torch.cat((multipliers, pending[None]))
                 break
             idx = int(drop)
-            del active[idx], normals[idx]
+            qr.remove(idx)
+            del active[idx], normals[idx], lengths[idx]
             multipliers = torch.cat((multipliers[:idx], multipliers[idx+1:]))
+        else:
+            raise ProjectionBudgetExhausted('Dual correction update budget exhausted')
         if not bool(torch.isfinite(x).all() & torch.isfinite(multipliers).all()):
             raise FloatingPointError('Nonfinite dual correction')
-    raise FloatingPointError('Dual correction update budget exhausted')
-
 
 def _second_order(factor, blocks, white):
     # Numerical cushion on the strictly positive dental inequalities only;

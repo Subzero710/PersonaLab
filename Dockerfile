@@ -35,6 +35,17 @@ RUN python -m venv --system-site-packages /opt/mediapipe \
         --constraint /tmp/constraints.txt mediapipe==0.10.32 \
     && /opt/mediapipe/bin/python -m pip check
 
+# Isolate the cuOpt CUDA 12.9 userspace from the pinned torch cu128 environment.
+# Only the CUDA image contains the mandatory GPU restoration solver.
+RUN if [ "$TORCH_VARIANT" = "cu128" ]; then \\
+        python -m venv /opt/cuopt && \\
+        /opt/cuopt/bin/python -m pip install --no-cache-dir \\
+            --extra-index-url https://pypi.nvidia.com \\
+            "nvidia-cuda-runtime-cu12==12.9.*" "cuopt-cu12==26.8.0" && \\
+        /opt/cuopt/bin/python -m pip check && \\
+        /opt/cuopt/bin/python -c 'from cuopt.linear_programming.solver import Solve; from cuopt.linear_programming.data_model import DataModel; from cuopt.linear_programming.solver_settings import SolverSettings, SolverMethod'; \\
+    fi
+
 WORKDIR /app
 COPY persona_lab/ /app/persona_lab/
 COPY tests/ /app/tests/

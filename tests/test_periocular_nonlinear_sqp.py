@@ -181,3 +181,127 @@ def test_real_cuda_native_periocular_forward():
     assert not result.defects, result.defects
     actual = domain.shapes['neutral']['left'].evaluate(domain.template, neutral, 'left')
     assert np.isfinite(actual.eigenvalues).all()
+
+def test_strict_contact_mode_is_explicit_and_serialized():
+    from persona_lab.fitting.configuration import LevenbergMarquardtConfig, Stage
+
+    kwargs = dict(
+        ocular_native_domain=True, dental_envelope="original.json",
+        dental_envelope_sha256="b" * 64, train_joints=("head", "left_eye", "right_eye"),
+        camera_mode="estimated", camera_model="perspective", focal_mode="per-observation",
+        initial_focal_factor=1., expression_limit=None,
+        identity_weight=0., expression_weight=0., pose_weight=0., camera_weight=0.,
+        lm=LevenbergMarquardtConfig(fp64_square_root=True),
+        stages=(Stage("joint", 1, ("identity", "expression", "pose", "camera"), 1.),),
+    )
+    config = FitConfig(**kwargs, periocular_contact_only=True)
+    serialized = config.to_dict()
+    assert config.periocular_enabled
+    assert serialized["periocular_contact_only"] is True
+    assert serialized["periocular_restoration_iterations"] == 60
+    assert "periocular_reference" not in serialized
+    assert "periocular_reference_sha256" not in serialized
+    assert FitConfig.from_dict(serialized) == config
+    assert not FitConfig(**kwargs).periocular_enabled
+    assert "periocular_contact_only" not in FitConfig(**kwargs).to_dict()
+    with pytest.raises(ValueError, match="not both"):
+        FitConfig(**kwargs, periocular_contact_only=True,
+                  periocular_reference="ref.json", periocular_reference_sha256="a"*64)
+    with pytest.raises(ValueError, match="native ocular and dental"):
+        FitConfig(periocular_contact_only=True)
+    with pytest.raises(ValueError, match="must be boolean"):
+        FitConfig(**kwargs, periocular_contact_only=1)
+
+
+def test_contact_only_snapshot_does_not_invent_shape_bounds():
+    from persona_lab.fitting.periocular_domain import PeriocularDomain
+    from persona_lab.periocular.contact import ContactState, Witness
+
+    domain = PeriocularDomain.__new__(PeriocularDomain)
+    domain.contact_only = True
+    domain.shapes = None
+    domain.digest = None
+    domain.length = 1.
+    vertices = np.array([[0., 0., -0.1], [1., 0., 0.], [0., 1., 0.]])
+    domain.template = vertices
+    domain.mesh_tensors = lambda *a: {None: torch.from_numpy(vertices)}
+    clear = ContactState({}, {}, {}, {}, {})
+    row = Witness("vertex_face", (0, 0), (0, 1), (1., -1.), (0., 0., 1.))
+    crossing = ContactState(
+        {}, {("left", 0): {"allowed": False}},
+        {("left", "vertex_face", 0, 0): row}, {}, {})
+    domain.contact = SimpleNamespace(evaluate=lambda *a, **k: clear)
+    state = domain.snapshot(None, None)
+    assert state.feasible and state.shapes == {None: {}}
+    report = domain.report(state, ())
+    assert report["mode"] == "strict_contact"
+    assert report["shape_bounds_enforced"] is False
+    assert report["states"]["neutral"]["shape"]["left"]["status"] == "not_enforced_no_empirical_reference"
+    assert domain.separate_shape(None, None, None, None, set()) == []
+    domain.contact = SimpleNamespace(evaluate=lambda *a, **k: crossing)
+    state = domain.snapshot(None, None)
+    assert not state.feasible
+    assert state.cuts[(None, "contact", "left", "vertex_face", 0, 0)] == row
+
+
+def test_contact_only_seed_migration_is_not_a_mode_switch(tmp_path):
+    f, _ = _problem()
+    point = BlockVector(f([0.2]), f([[1.], [2.]]))
+    old = dict(config={'dental_envelope_sha256': 'c'*64}, input_hashes={'images': 'b'*64})
+    strict = dict(old, config=dict(old['config'], periocular_contact_only=True))
+    empirical = dict(old, config=dict(old['config'], periocular_reference_sha256='a'*64))
+    path = tmp_path / 'old.npz'
+    checksum = save_checkpoint(path, point, context=old, iteration=320, damping=1e-6,
+                               objective=0.1, details={'phase': 'input'})
+    args = dict(template=point, minimum_damping=1e-8, maximum_damping=1.)
+    load_checkpoint(path, expected_sha256=checksum, context=strict, legacy_seed=True, **args)
+    path2 = tmp_path / 'strict.npz'
+    checksum2 = save_checkpoint(path2, point, context=strict, iteration=320, damping=1e-6,
+                                objective=0.1, details={'phase': 'restoration'})
+    with pytest.raises(ValueError, match="legacy seed"):
+        load_checkpoint(path2, expected_sha256=checksum2, context=empirical, legacy_seed=True, **args)
+    with pytest.raises(ValueError, match="context"):
+        load_checkpoint(path2, expected_sha256=checksum2, context=empirical, **args)
+
+
+def test_real_cuda_native_strict_contact_without_reference():
+    path = os.environ.get("PERSONALAB_GNM_MODEL_FILE")
+    if path is None:
+        pytest.skip("Required authenticated real input: PERSONALAB_GNM_MODEL_FILE")
+    assert torch.cuda.is_available(), "Real native qualification requires CUDA"
+    from persona_lab.benchmark.model import load_benchmark_model
+    from persona_lab.fitting.periocular_domain import PeriocularDomain
+    model = load_benchmark_model(path, dtype=torch.float64, device=torch.device("cuda"))
+    config = SimpleNamespace(periocular_contact_only=True, periocular_reference=None,
+                             periocular_reference_sha256=None)
+    domain = PeriocularDomain(model, config)
+    assert model.reference.is_cuda and model.reference.dtype == DTYPE
+    assert domain.shapes is None
+    assert all(not domain.contact.crossings[side] and not domain.contact.interior[side]
+               for side in ("left", "right"))
+    neutral = model.head().cpu().numpy()
+    result = domain.contact.evaluate(neutral, exhaustive=True)
+    assert len(domain.topology.skin) == 24820
+    assert all(not pair["reviewed_exception"] for pair in result.pairs.values())
+    assert all(not vertex["allowed"] for vertex in result.interior.values())
+    # Initial native infeasibility is an observation to be restored, not an exemption.
+
+def test_strict_contact_cli_rejects_conflicting_inputs_and_cpu():
+    import argparse
+    from persona_lab.fitting.sqp_replay import check_periocular_options, periocular_options
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--device", required=True)
+    periocular_options(parser)
+    good = parser.parse_args(["--device", "cuda:0", "--periocular-contact-only"])
+    check_periocular_options(parser, good)
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--device", "cuda:0", "--periocular-contact-only",
+                           "--periocular-reference", "ref.json"])
+    with pytest.raises(SystemExit):
+        check_periocular_options(parser, parser.parse_args([
+            "--device", "cuda:0", "--periocular-contact-only",
+            "--periocular-reference-sha256", "a"*64]))
+    with pytest.raises(SystemExit):
+        check_periocular_options(parser, parser.parse_args([
+            "--device", "cpu", "--periocular-contact-only"]))

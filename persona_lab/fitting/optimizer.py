@@ -186,7 +186,7 @@ def _fit_identity(model, observations, config, initial, progress, trace_stages, 
         if not dental_initial["all"]["feasible"] or not dental_initial["compact"]["feasible"]:
             raise ValueError(f"Initial geometry violates the dental envelope: {dental_initial}")
     periocular_initial = None
-    if config.periocular_reference is not None:
+    if config.periocular_enabled:
         from .periocular_domain import PeriocularDomain
         parameters.periocular = PeriocularDomain(model, config)
         snapshot = parameters.periocular.snapshot(parameters, parameters.values())
@@ -366,8 +366,13 @@ def _fit_identity(model, observations, config, initial, progress, trace_stages, 
                                         "reference_sha256": config.periocular_reference_sha256}
         dental_validity["status"] = ("dental_ocular_and_periocular_domain_enforced" if final is not None
                                      else "anatomical_state_unavailable")
-        dental_validity["enabled_constraints"].extend(["periocular_principal_stretch", "periocular_signed_dihedral",
-                                                       "periocular_skin_globe_contact"])
+        dental_validity["enabled_constraints"].append("periocular_skin_globe_contact")
+        if not config.periocular_contact_only:
+            dental_validity["enabled_constraints"].extend(
+                ["periocular_principal_stretch", "periocular_signed_dihedral"])
+        dental_validity["periocular"]["mode"] = (
+            "strict_contact" if config.periocular_contact_only else "empirical_reference")
+        dental_validity["periocular"]["shape_bounds_enforced"] = not config.periocular_contact_only
         dental_validity["ocular"]["contacts_enforced"] = final is not None
         if final is None:
             dental_validity["final_kkt"] = None

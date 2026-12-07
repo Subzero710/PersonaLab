@@ -1,6 +1,35 @@
 # Contraintes périoculaires non linéaires
 
-Le mode s’active avec `periocular_reference` et `periocular_reference_sha256` dans une configuration du SQP natif. Il exige l’actif GNM Head v3.0 authentifié, l’enveloppe dentaire d’origine, les domaines oculaires natifs et le calcul GNM en CUDA FP64. Le mode consomme toutes les observations Facepoints. La fonction objectif reste la somme des résidus de reprojection du fit d’origine. IPC Toolkit `1.5.0` opère sur CPU pour ses prédicats et la détection continue. Le maillage natif, les Jacobiennes et le SQP sont calculés en CUDA. [API IPC](https://ipctk.xyz/python-api/ccd.html) · [Licence MIT et version 1.5.0](https://github.com/ipc-sim/ipc-toolkit/tree/v1.5.0)
+Le mode empirique s’active avec `periocular_reference` et `periocular_reference_sha256` dans une configuration du SQP natif. Il exige l’actif GNM Head v3.0 authentifié, l’enveloppe dentaire d’origine, les domaines oculaires natifs et le calcul GNM en CUDA FP64. Le mode consomme toutes les observations Facepoints. La fonction objectif reste la somme des résidus de reprojection du fit d’origine. IPC Toolkit `1.5.0` opère sur CPU pour ses prédicats et la détection continue. Le maillage natif, les Jacobiennes et le SQP sont calculés en CUDA. [API IPC](https://ipctk.xyz/python-api/ccd.html) · [Licence MIT et version 1.5.0](https://github.com/ipc-sim/ipc-toolkit/tree/v1.5.0)
+
+## Mode de contact strict sans référentiel empirique
+
+Le mode explicite `--periocular-contact-only` (configuration `periocular_contact_only: true`)
+active les contrôles peau/globe, les vérifications de validité des triangles cutanés et
+des coques oculaires déjà présentes dans `ContactDomain`, la restauration et la CCD
+existantes, sans aucune exception de pénétration. Il est incompatible avec
+`--periocular-reference` et `--periocular-reference-sha256`. Il n'existe aucun basculement
+automatique vers ce mode quand une référence est absente, invalide ou inaccessible.
+
+Ce mode ne contraint pas les étirements ni les dièdres sur une enveloppe physiologique.
+L'audit indépendant continue à les mesurer et indique `shape_bounds_enforced: false`.
+Les rapports distinguent le mode `strict_contact` du mode `empirical_reference`. Le
+champ `feasible_for_enabled_constraints` désigne la faisabilité des contraintes
+effectivement activées ; `feasible_for_reviewed_constraints` vaut `null` en mode strict
+sans référence. Ce n'est pas une validation anatomique intégrale, ni une certification
+d'absence d'auto-intersections de toute la peau. Les contraintes dentaires et oculaires
+restent obligatoires et inchangées.
+
+Pour reprendre le checkpoint historique 320 en mode contact strict, reprendre la
+commande `sqp_continue` ci-dessous et remplacer **les deux** options de référence
+périoculaire par `--periocular-contact-only`, en conservant tous les fichiers, empreintes,
+options CUDA et `--seed-*` existants. Pour l'audit indépendant, remplacer
+`--reference "$REFERENCE" --reference-sha256 "$REFERENCE_SHA"` par
+`--periocular-contact-only`. Utiliser un nouveau dossier de sortie. Le changement de
+mode n'est pas autorisé pour la reprise normale d'un checkpoint déjà périoculaire.
+
+Un test CUDA de contact strict est disponible avec `PERSONALAB_GNM_MODEL_FILE` seul.
+Le test CUDA du mode empirique conserve ses trois entrées obligatoires.
 
 ## Définition des inégalités
 
@@ -89,3 +118,31 @@ docker compose --profile cuda run --rm personalab-cuda \
 ```
 
 Les maillages `neutral.obj` et `posed-01.obj` à `posed-09.obj` sont des exports en mètres. `posed-meshes.json` les associe aux identifiants sources. `final-kkt.json` indique le statut des multiplicateurs au dernier itéré. Rapport des résultats réussi lorsque les deux commandes de qualification retournent zéro, les 5 580 observations sont présentes, et l’audit exact valide l’ensemble des contraintes revues. La portée du résultat reste celle de l’enveloppe empirique et de son protocole.
+
+### GPU epigraph restoration
+
+The initial infeasible state is restored by one sparse linear program per
+origin and working-set update. All native dental and ocular rows remain
+hard; each existing nonlinear witness satisfies `s + J*d + t >= 0`,
+with `0 <= t <= max(-s, 0)`. Additional hard contact rows protect unique
+interior closest-face depth branches and newly separated contacts.
+A frozen SAT witness is not itself a physical depth; tied closest-face
+branches are not treated as a conjunction of no-worsening inequalities.
+
+`cuopt-cu12==26.8.0` is installed in `/opt/cuopt` only for the CUDA image,
+isolating the CUDA 12.9 userspace from PyTorch cu128. The sparse matrix is
+assembled in FP64 on CUDA; it is transferred once through a temporary
+host file to an isolated PDLP GPU process. PDLP double precision is explicit,
+CPU simplex, presolve, and crossover are not selected. There is no CPU
+solver fallback. The zero step with the initial epigraph debt is supplied as a known feasible starting point. Solver status is not an exact infeasibility certificate.
+
+The old QR-metric minimum-displacement tie-break is not retained in
+restoration: this LP minimizes the worst linearized violation only.
+The SQP used after restoration is unchanged. All original exact dental,
+ocular, endpoint, non-aggravation and continuous contact checks must pass
+before a step is committed. A solver time/iteration limit only supplies
+a candidate if it passes the independent linear verification and strictly
+improves the linearized merit. The GPU LP time budget is 300 seconds;
+non-improvement, a failed certificate or missing GPU solver is explicit.
+An optional `PERSONALAB_RESTORATION_LP_EXPORT` directory receives the
+actual sparse problems as unique NPZ files for offline qualification.

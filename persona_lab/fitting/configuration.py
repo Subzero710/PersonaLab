@@ -217,6 +217,7 @@ class FitConfig:
     periocular_reference: str | None = None
     periocular_reference_sha256: str | None = None
     periocular_restoration_iterations: int = 60
+    periocular_contact_only: bool = False
 
     def __post_init__(self):
         constraints = self.anatomical_constraints
@@ -232,6 +233,13 @@ class FitConfig:
         if self.ocular_native_domain and (self.dental_envelope is None or self.train_joints is None
                 or set(self.train_joints) != {"head", "left_eye", "right_eye"}):
             raise ValueError("Ocular native domain requires dental constraints and all three head/eye joints")
+        if type(self.periocular_contact_only) is not bool:
+            raise ValueError("periocular_contact_only must be boolean")
+        if self.periocular_contact_only and (self.periocular_reference is not None
+                                             or self.periocular_reference_sha256 is not None):
+            raise ValueError("Select strict periocular contact or an empirical reference, not both")
+        if self.periocular_contact_only and not self.ocular_native_domain:
+            raise ValueError("Strict periocular contact requires the native ocular and dental SQP domain")
         if (self.periocular_reference is None) != (self.periocular_reference_sha256 is None):
             raise ValueError("Periocular fitting requires both the reviewed reference and its SHA-256")
         if self.periocular_reference is not None:
@@ -239,6 +247,7 @@ class FitConfig:
             if (not self.ocular_native_domain or not isinstance(self.periocular_reference, str)
                     or not self.periocular_reference.strip() or not is_digest(self.periocular_reference_sha256)):
                 raise ValueError("Periocular reference requires the native ocular and dental SQP domain")
+        if self.periocular_enabled:
             _integer(self.periocular_restoration_iterations, "periocular_restoration_iterations", 1)
         if (self.dental_envelope is None) != (self.dental_envelope_sha256 is None):
             raise ValueError("Dental envelope requires both path and SHA-256")
@@ -358,6 +367,10 @@ class FitConfig:
                     ("estimated", "perspective", "per-observation")):
                 raise ValueError("Dental-constrained fitting requires one joint identity/expression/pose/camera stage")
 
+    @property
+    def periocular_enabled(self):
+        return self.periocular_contact_only or self.periocular_reference is not None
+
     def coefficient_regularization(self):
         """Describe the native-coordinate L2 term recorded with new fits."""
         return {
@@ -382,9 +395,12 @@ class FitConfig:
         options = asdict(self)
         if not self.ocular_native_domain:
             del options["ocular_native_domain"]
+        if not self.periocular_contact_only:
+            del options["periocular_contact_only"]
         if self.periocular_reference is None:
-            for name in ("periocular_reference", "periocular_reference_sha256", "periocular_restoration_iterations"):
-                del options[name]
+            del options["periocular_reference"], options["periocular_reference_sha256"]
+        if not self.periocular_enabled:
+            del options["periocular_restoration_iterations"]
         if not self.anatomical_constraints:
             del options["anatomical_constraints"]
         if self.dental_envelope is None:

@@ -69,9 +69,12 @@ def load_checkpoint(path, *, expected_sha256, context, template, minimum_damping
             raise ValueError('Unsupported checkpoint metadata')
         stored = metadata['context']
         if legacy_seed:
-            if ('periocular_reference_sha256' not in context['config']
-                    or 'periocular_reference_sha256' in stored['config']):
-                raise ValueError('A legacy seed must precede the nonlinear reference')
+            def nonlinear(settings):
+                return ("periocular_reference_sha256" in settings
+                        or settings.get("periocular_contact_only") is True)
+
+            if not nonlinear(context['config']) or nonlinear(stored['config']):
+                raise ValueError('A legacy seed must precede the nonlinear periocular domain')
             # A deliberately migrated seed still authenticates the source fit,
             # model, selected coordinates and every source data digest. Its
             # old implementation and local installation paths can differ.
